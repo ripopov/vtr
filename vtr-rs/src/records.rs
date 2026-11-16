@@ -594,6 +594,12 @@ pub(crate) struct RecordDirectory {
     blob_offset: usize,
 }
 
+pub(crate) fn id_range(ids: &[RecordId], first: RecordId, last: RecordId) -> &[RecordId] {
+    let begin = ids.partition_point(|id| *id < first);
+    let end = ids.partition_point(|id| *id <= last);
+    &ids[begin..end]
+}
+
 pub struct RecordBlockView<'a> {
     directory: Cow<'a, RecordDirectory>,
     blobs: &'a [u8],
@@ -873,6 +879,42 @@ impl<'a> RecordBlockView<'a> {
     pub(crate) fn query_with_pages(
         &self,
         query: RecordQuery,
+        load_page: impl FnMut(u32) -> Result<Arc<Vec<u8>>>,
+        visit: impl FnMut(LocatedRecord) -> bool,
+    ) -> Result<()> {
+        self.query_selection(query, None, None, load_page, visit)
+    }
+
+    /// Parent IDs must be sorted so their range can exclude segments before decompression.
+    pub(crate) fn query_parents(
+        &self,
+        query: RecordQuery,
+        parents: Option<&[RecordId]>,
+        load_page: impl FnMut(u32) -> Result<Arc<Vec<u8>>>,
+        visit: impl FnMut(LocatedRecord) -> bool,
+    ) -> Result<()> {
+        self.query_selection(query, parents, None, load_page, visit)
+    }
+
+    pub(crate) fn query_ids(
+        &self,
+        ids: &[RecordId],
+        visit: impl FnMut(LocatedRecord) -> bool,
+    ) -> Result<()> {
+        self.query_selection(
+            RecordQuery::default(),
+            None,
+            Some(ids),
+            |page| self.read_page(page).map(Arc::new),
+            visit,
+        )
+    }
+
+    fn query_selection(
+        &self,
+        query: RecordQuery,
+        parents: Option<&[RecordId]>,
+        ids: Option<&[RecordId]>,
         mut load_page: impl FnMut(u32) -> Result<Arc<Vec<u8>>>,
         mut visit: impl FnMut(LocatedRecord) -> bool,
     ) -> Result<()> {
@@ -896,6 +938,11 @@ impl<'a> RecordBlockView<'a> {
                 || query.parent.is_some_and(|id| {
                     id != 0 && (id < segment.min_parent || id > segment.max_parent)
                 })
+                || parents.is_some_and(|ids| {
+                    ids.get(ids.partition_point(|id| *id < segment.min_parent))
+                        .is_none_or(|id| *id > segment.max_parent)
+                })
+                || ids.is_some_and(|ids| id_range(ids, segment.min_id, segment.max_id).is_empty())
                 || query.end < segment.begin
                 || query.begin > segment.end
             {
@@ -952,7 +999,9 @@ impl<'a> RecordBlockView<'a> {
                     };
                 let selected = matches_time
                     && query.parent.is_none_or(|wanted| wanted == parent)
-                    && query.id.is_none_or(|wanted| wanted == id);
+                    && parents.is_none_or(|ids| ids.binary_search(&parent).is_ok())
+                    && query.id.is_none_or(|wanted| wanted == id)
+                    && ids.is_none_or(|ids| ids.binary_search(&id).is_ok());
                 let payload = if selected {
                     arguments.read(self.types, datatype)?
                 } else {

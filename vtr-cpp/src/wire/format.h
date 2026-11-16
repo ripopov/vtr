@@ -196,6 +196,8 @@ Attributes read_column_attrs(std::array<Cursor, 7>& columns, std::uint64_t strin
                              std::size_t values = SIZE_MAX);
 void skip_column_attrs(std::array<Cursor, 7>& columns, std::uint64_t strings,
                        std::size_t values = SIZE_MAX);
+void skip_attribute_rows(std::array<Cursor, 7>& columns, std::uint64_t count, std::uint64_t strings,
+                         std::size_t values);
 
 template <std::size_t N> Bytes pack_columns(const std::array<Bytes, N>& columns) {
     Bytes raw;

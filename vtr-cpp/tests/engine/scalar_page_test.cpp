@@ -66,6 +66,42 @@ int main(int argc, char** argv) {
         auto raw =
             scalar_page::encode(types, type, pointers, [](auto g) { return g == 4 ? 0 : 1; });
         const std::array<GeneratorId, 2> ids{4, 9};
+        const auto valid_block =
+            encode_transaction_block(8, types, generators, std::span(rows).first(2), {},
+                                     {4096, vtr::detail::wire::Codec::stored});
+        TransactionBlockView valid_view(valid_block, types, generators);
+        const auto& page = valid_view.pages().front();
+        const auto blob = valid_block.size() - page.blob_length;
+        d::Cursor frame(View(valid_block).subspan(blob));
+        frame.byte();
+        frame.var();
+        d::Cursor columns(frame.data);
+        columns.byte();
+        columns.fixed<TypeId>();
+        const auto count = columns.fixed<std::uint32_t>();
+        std::array<std::size_t, 6> offsets{};
+        for (auto& offset : offsets) {
+            const auto width = columns.byte();
+            const auto plane = columns.take(width * count);
+            check(width == 1);
+            offset = plane.data() - valid_block.data();
+        }
+        for (const auto [column, value] :
+             {std::pair{0u, 0u}, std::pair{4u, 1u}, std::pair{5u, 5u}, std::pair{5u, 0x60u}}) {
+            auto malformed = valid_block;
+            malformed[offsets[column]] = value;
+            TransactionBlockView view(malformed, types, generators);
+            std::size_t delivered = 0;
+            auto visit = [&](const auto&) {
+                ++delivered;
+                return true;
+            };
+            rejects([&] { view.transactions({.generator = 9}, visit); });
+            check(delivered == 0);
+            rejects([&] { view.lookup_ids(std::array<RecordId, 1>{1}, false, false, visit); });
+            check(delivered == 0);
+            rejects([&] { view.validate(); });
+        }
         auto decode = [&](View bytes, std::size_t count = 2, std::size_t limit = 64 << 20) {
             return scalar_page::decode(bytes, types, generators, ids, count, limit,
                                        [](const auto&) { return true; });

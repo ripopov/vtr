@@ -482,6 +482,22 @@ impl<'a> AttributeReader<'a> {
         self.decode::<false>().map(|_| ())
     }
 
+    pub(crate) fn skip_many(&mut self, count: u64) -> Result<()> {
+        if let Ok(count) = usize::try_from(count)
+            && self.columns[0].remaining() >= count
+        {
+            let mut cursor = self.columns[0];
+            if cursor.take(count)?.iter().all(|byte| *byte == 0) {
+                self.columns[0] = cursor;
+                return Ok(());
+            }
+        }
+        for _ in 0..count {
+            self.skip()?;
+        }
+        Ok(())
+    }
+
     fn decode<const RETAIN: bool>(&mut self) -> Result<Attributes> {
         let count = self.columns[0].var()?;
         if count > self.columns[2].remaining() as u64 {

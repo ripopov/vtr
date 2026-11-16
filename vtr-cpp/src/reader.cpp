@@ -459,9 +459,9 @@ struct Reader::Impl {
     Provenance ending;
 
     Impl(const std::filesystem::path& path, ReaderOptions options)
-        : backend(path.string(),
-                  {options.verify_checksums, options.owner_cache_entries, options.owner_cache_bytes,
-                   options.max_payload_bytes, options.located_page_cache_bytes}),
+        : backend(path.string(), {options.verify_checksums, options.owner_cache_entries,
+                                  options.owner_cache_bytes, options.max_payload_bytes,
+                                  options.located_page_cache_bytes, options.selection_index_bytes}),
           schema(std::make_shared<detail::PayloadSchema>(backend.container().retained_types(),
                                                          detail::identity(backend.trace_id()),
                                                          options.max_payload_bytes)),
@@ -623,6 +623,35 @@ std::optional<Record> Reader::lookup(RecordId id) const {
     });
 }
 
+void Reader::lookup_many(std::span<const RecordId> ids,
+                         const std::function<Flow(std::size_t, const Record&)>& visit) const {
+    detail::translate([&] {
+        std::vector<detail::engine::RecordId> raw;
+        raw.reserve(ids.size());
+        for (auto id : ids)
+            raw.push_back(id.value);
+        impl_->backend.lookup_many(raw, [&](std::size_t index, const auto& record) {
+            return visit(index, impl_->retain(record)) == Flow::next;
+        });
+    });
+}
+
+void Reader::summaries(std::span<const RecordId> ids,
+                       const std::function<Flow(std::size_t, const RecordSummary&)>& visit) const {
+    detail::translate([&] {
+        std::vector<detail::engine::RecordId> raw;
+        raw.reserve(ids.size());
+        for (auto id : ids)
+            raw.push_back(id.value);
+        impl_->backend.lookup_many(
+            raw,
+            [&](std::size_t index, const auto& record) {
+                return visit(index, RecordSummary(impl_->retain(record))) == Flow::next;
+            },
+            false);
+    });
+}
+
 void Reader::transactions(TransactionQuery query,
                           const std::function<Flow(const Record&)>& visit) const {
     detail::check_window(query.time);
@@ -702,6 +731,42 @@ Expansion Reader::expand(RecordId owner) const {
             result.missing_blocks.push_back(BlockId(block));
         }
         return result;
+    });
+}
+
+std::vector<Expansion> Reader::expand_many(std::span<const Record> owners) const {
+    return detail::translate([&] {
+        std::vector<Expansion> results;
+        std::vector<std::vector<std::uint64_t>> blocks;
+        std::vector<detail::engine::OwnerLocator> locators;
+        results.reserve(owners.size());
+        blocks.reserve(owners.size());
+        locators.reserve(owners.size());
+        for (const auto& owner : owners) {
+            if (owner.storage_->payload.schema->origin != identity())
+                throw Error(ErrorCode::wrong_recording,
+                            "Expansion owner belongs to another recording");
+            detail::binary::require(owner.kind() == RecordKind::transaction,
+                                    "only ordinary transactions own located activity");
+            results.push_back({owner, {}, {}, true});
+            auto& numbers = blocks.emplace_back();
+            for (auto block : owner.child_blocks())
+                numbers.push_back(block.value);
+            locators.push_back({owner.id().value, numbers});
+        }
+        impl_->backend.expand_locations(
+            locators,
+            [&](std::size_t index, const auto& record) {
+                results[index].located.push_back(impl_->retain(record));
+            },
+            [&](std::size_t index, std::uint64_t block) {
+                results[index].missing_blocks.push_back(BlockId(block));
+                results[index].complete = false;
+            });
+        for (auto& result : results)
+            std::sort(result.located.begin(), result.located.end(),
+                      [](const auto& a, const auto& b) { return a.id() < b.id(); });
+        return results;
     });
 }
 
@@ -830,8 +895,8 @@ ValidationReport Reader::validate() const {
 
 vtr::CacheStats Reader::cache_stats() const noexcept {
     auto stats = impl_->backend.cache_stats();
-    return {stats.owner_entries, stats.accounted_bytes, stats.located_pages,
-            stats.located_page_bytes};
+    return {stats.owner_entries,      stats.accounted_bytes,   stats.located_pages,
+            stats.located_page_bytes, stats.selection_entries, stats.selection_bytes};
 }
 
 void Reader::clear_cache() const {

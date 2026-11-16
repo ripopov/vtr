@@ -3,7 +3,10 @@
 use std::{
     io::{Read, Write},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::{Error, Result, wire::Cursor};
@@ -247,6 +250,7 @@ pub struct Container {
     pub fingerprint: Option<Fingerprint>,
     sections: Vec<Section>,
     verify_crc: bool,
+    verified: Vec<AtomicBool>,
 }
 
 impl Container {
@@ -294,6 +298,7 @@ impl Container {
             fingerprint: None,
             sections: Vec::new(),
             verify_crc,
+            verified: Vec::new(),
         };
         let bytes = container.data.bytes();
         if use_directory && bytes.len() >= 56 && bytes.ends_with(&TRAILER_MAGIC) {
@@ -367,6 +372,11 @@ impl Container {
                     Completion::Incomplete
                 };
                 container.dropped = dropped;
+                if verify_crc {
+                    container.verified = (0..sections.len())
+                        .map(|_| AtomicBool::new(false))
+                        .collect();
+                }
                 container.sections = sections;
                 return Ok(container);
             }
@@ -415,6 +425,11 @@ impl Container {
             container.sections.push(section);
         }
         container.dropped = bytes.len() as u64 - offset;
+        if verify_crc {
+            container.verified = (0..container.sections.len())
+                .map(|_| AtomicBool::new(false))
+                .collect();
+        }
         Ok(container)
     }
 
@@ -458,13 +473,28 @@ impl Container {
 
     pub fn payload(&self, section: &Section, force_crc: bool) -> Result<&[u8]> {
         let payload = self.slice(section.payload_offset(), section.length)?;
-        if self.verify_crc || force_crc {
+        if !self.verify_crc && !force_crc {
+            return Ok(payload);
+        }
+        let verified = self
+            .sections
+            .binary_search_by_key(&section.offset, |entry| entry.offset)
+            .ok()
+            .filter(|&index| self.sections[index] == *section)
+            .and_then(|index| self.verified.get(index));
+        if force_crc
+            || (self.verify_crc && !verified.is_some_and(|flag| flag.load(Ordering::Relaxed)))
+        {
             let expected =
                 u32::from_le_bytes(self.slice(section.offset + 16, 4)?.try_into().unwrap());
             if expected != 0 && expected != crc32fast::hash(payload) {
                 return Err(Error::Checksum {
                     offset: section.offset,
                 });
+            }
+            // Mapped recording bytes must remain immutable for the reader's lifetime.
+            if let Some(verified) = verified {
+                verified.store(true, Ordering::Relaxed);
             }
         }
         Ok(payload)

@@ -67,10 +67,10 @@ inline Bytes encode(const Types& types, TypeId type, std::span<const Transaction
     return out;
 }
 
-template <class Visit>
+template <bool Selective = false, class Visit>
 bool decode(View raw, const Types& types, const Generators& generators,
             std::span<const GeneratorId> ids, std::uint64_t expected, std::size_t limit,
-            Visit&& visit) {
+            Visit&& visit, std::optional<TransactionQuery> query = {}) {
     d::Cursor in(raw);
     d::require(in.byte() == 2, "invalid scalar page version");
     auto type = in.fixed<TypeId>(), count = in.fixed<std::uint32_t>();
@@ -119,14 +119,17 @@ bool decode(View raw, const Types& types, const Generators& generators,
         d::require(classification <= 255, "scalar classification overflows");
         tx.status = classification & 15;
         tx.span_kind = classification >> 4;
-        for (std::size_t c = 6; c < columns; ++c) {
-            const auto word = value(c, i);
-            auto* output = tx.payload.data() + (c - 6) * sizeof(word);
-            if constexpr (std::endian::native == std::endian::little) {
-                std::memcpy(output, &word, sizeof(word));
-            } else {
-                for (unsigned byte = 0; byte < sizeof(word); ++byte)
-                    output[byte] = static_cast<std::uint8_t>(word >> (byte * 8));
+        // Unsigned planes are validated as columns, independently of row materialization.
+        if (!Selective || query->matches_owner(tx)) {
+            for (std::size_t c = 6; c < columns; ++c) {
+                const auto word = value(c, i);
+                auto* output = tx.payload.data() + (c - 6) * sizeof(word);
+                if constexpr (std::endian::native == std::endian::little) {
+                    std::memcpy(output, &word, sizeof(word));
+                } else {
+                    for (unsigned byte = 0; byte < sizeof(word); ++byte)
+                        output[byte] = static_cast<std::uint8_t>(word >> (byte * 8));
+                }
             }
         }
         if (!visit(tx)) {

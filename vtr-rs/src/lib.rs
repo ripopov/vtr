@@ -36,7 +36,9 @@ pub use recording::{
 pub use records::{GeneratorId, RecordId, RecordKind, RecordQuery, SpanKind};
 pub use schema::{Payload, PayloadReader, TypeId, Types};
 pub use signal::{Logic, LogicStates, OwnedSignalValue, SignalValue};
-pub use trace::{Blackout, FormatLocale, PayloadView, ReadOptions, Reader, Record, TimeWindow};
+pub use trace::{
+    Blackout, FormatLocale, PayloadView, ReadOptions, Reader, Record, RecordSummary, TimeWindow,
+};
 pub use transactions::{Relation, TransactionQuery};
 
 pub mod logging;

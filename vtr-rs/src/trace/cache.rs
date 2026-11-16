@@ -7,6 +7,7 @@ use std::{
 };
 
 pub(super) type PageCache = Cache<(u64, u32), Arc<Vec<u8>>>;
+pub(super) type SelectionCache = Cache<(u64, u32), Arc<Vec<crate::GeneratorId>>>;
 
 pub(super) struct Cache<K, V> {
     entries: HashMap<K, (usize, V)>,

@@ -574,6 +574,55 @@ void reader_cache_failures(const fs::path& directory) {
     throw std::runtime_error("reader cache allocation sweep never reached success");
 }
 
+void reader_selection_failures(const fs::path& directory) {
+    auto path = directory / "reader-selection.vtr";
+    Writer writer(path, {.codec = vtr::detail::wire::Codec::stored, .page_bytes = 128});
+    const std::array sources{writer.add_generator(none, "left", "OWNER"),
+                             writer.add_generator(none, "right", "OWNER")};
+    auto stages = writer.add_generator(none, "execute", "STAGE");
+    std::array<std::vector<RecordId>, 2> expected;
+    for (unsigned i = 0; i < 16; ++i) {
+        auto source = i / 8;
+        auto owner = writer.begin(sources[source], i * 10);
+        auto stage = writer.begin_stage(stages, owner, i * 10 + 1);
+        writer.end_stage(stage, i * 10 + 4);
+        writer.end(owner, i * 10 + 8);
+        expected[source].push_back(owner);
+    }
+    writer.close();
+    for (unsigned point = 0; point < 2048; ++point) {
+        Reader reader(path, {.verify_checksums = true, .selection_index_bytes = 512});
+        bool failed = false;
+        fail_after = point;
+        try {
+            reader.transactions({.generator = sources[1]}, [](const auto&) { return true; });
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        fail_after = -1;
+        for (unsigned source = 0; source < sources.size(); ++source) {
+            std::vector<RecordId> seen;
+            reader.transactions({.generator = sources[source]}, [&](const auto& row) {
+                seen.push_back(row.id);
+                return true;
+            });
+            check(seen == expected[source],
+                  "failed selection admission changed subsequent queries");
+            check(reader.cache_stats().selection_bytes <= 512,
+                  "failed selection admission exceeded budget");
+        }
+        reader.clear_cache();
+        check(reader.cache_stats().selection_bytes == 0,
+              "failed selection state survived clearing");
+        if (!failed) {
+            std::cout << "reader selection: " << point
+                      << " allocation failure points preserved reuse\n";
+            return;
+        }
+    }
+    throw std::runtime_error("reader selection allocation sweep never reached success");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc != 2) {
@@ -581,6 +630,7 @@ int main(int argc, char** argv) {
         }
         fs::create_directories(argv[1]);
         reader_cache_failures(argv[1]);
+        reader_selection_failures(argv[1]);
         allocation_free_recording(argv[1]);
         allocation_free_large_capture(argv[1]);
         failed_direct_capture(argv[1]);

@@ -5,6 +5,7 @@
 #include <deque>
 #include <list>
 #include <map>
+#include <set>
 
 namespace vtr::detail::engine {
 namespace {
@@ -16,35 +17,35 @@ std::size_t owned_bytes(const Transaction& tx) {
     return detail::memory_add(detail::owned_tx(tx), detail::memory_mul(indexes, 48));
 }
 
-class LocatedPageCache {
+template <class Value> class ReadCache {
   public:
     using Key = std::pair<std::uint64_t, std::uint32_t>;
 
   private:
     struct Entry {
         Key key;
-        std::shared_ptr<const Bytes> page;
+        std::shared_ptr<const Value> page;
+        std::size_t bytes;
     };
 
     using Queue = std::list<Entry>;
     const std::size_t limit_;
     std::size_t bytes_ = 0;
     Queue order_;
-    std::map<Key, Queue::iterator> entries_;
+    std::map<Key, typename Queue::iterator> entries_;
 
   public:
-    explicit LocatedPageCache(std::size_t limit) : limit_(limit) {}
+    explicit ReadCache(std::size_t limit) : limit_(limit) {}
 
-    std::shared_ptr<const Bytes> get(Key key) const {
+    std::shared_ptr<const Value> get(Key key) const {
         const auto found = entries_.find(key);
         return found == entries_.end() ? nullptr : found->second->page;
     }
 
-    void insert(Key key, const std::shared_ptr<const Bytes>& page) {
-        const auto bytes = page->capacity();
+    void insert(Key key, const std::shared_ptr<const Value>& page, std::size_t bytes) {
         if (!limit_ || bytes > limit_ || entries_.contains(key))
             return;
-        order_.push_back({key, page});
+        order_.push_back({key, page, bytes});
         try {
             entries_.emplace(key, std::prev(order_.end()));
         } catch (...) {
@@ -53,7 +54,7 @@ class LocatedPageCache {
         }
         while (bytes > limit_ - bytes_) {
             const auto& oldest = order_.front();
-            bytes_ -= oldest.page->capacity();
+            bytes_ -= oldest.bytes;
             entries_.erase(oldest.key);
             order_.pop_front();
         }
@@ -117,20 +118,21 @@ struct Reader::Impl {
     mutable std::deque<RecordId> order;
     mutable std::size_t cache_bytes = 0;
 
-    mutable LocatedPageCache located_pages;
+    mutable ReadCache<Bytes> located_pages;
+    mutable ReadCache<std::vector<GeneratorId>> selection;
 
     std::shared_ptr<const Bytes> located_page(std::uint64_t block, std::uint32_t page) const {
-        const LocatedPageCache::Key key{block, page};
+        const ReadCache<Bytes>::Key key{block, page};
         if (auto found = located_pages.get(key))
             return found;
         auto raw = std::make_shared<const Bytes>(file.record_block(block)->read_page(page));
-        located_pages.insert(key, raw);
+        located_pages.insert(key, raw, raw->capacity());
         return raw;
     }
 
     Impl(const std::string& path, ReaderOptions opts)
         : file(path, opts.verify_checksums, opts.max_payload_bytes), options(opts),
-          located_pages(opts.located_page_cache_bytes) {}
+          located_pages(opts.located_page_cache_bytes), selection(opts.selection_index_bytes) {}
 
     void prime_owner(const Transaction& tx) const {
         if (options.owner_cache_entries && options.owner_cache_bytes && !cached(tx.id) &&
@@ -271,11 +273,55 @@ std::shared_ptr<const vtr::detail::wire::SignalData> Reader::load_signal(Id sign
 
 void Reader::transactions(TransactionQuery query,
                           const std::function<bool(const Transaction&)>& visit) const {
-    impl_->file.transactions(query, [&](const auto& tx) {
-        if (!tx.child_blocks.empty())
-            impl_->prime_owner(tx);
-        return visit(tx);
-    });
+    require(query.begin <= query.end, "invalid transaction window");
+    if (!query.generator) {
+        impl_->file.transactions(query, [&](const auto& tx) {
+            if (!tx.child_blocks.empty())
+                impl_->prime_owner(tx);
+            return visit(tx);
+        });
+        return;
+    }
+    bool running = true;
+    for (const auto& section : impl_->file.sections()) {
+        if (section.kind != 5 || query.end < section.aux0 || query.begin > section.aux1)
+            continue;
+        const auto& view = *impl_->file.transaction_block(section.block_number);
+        if (!view.matches(query))
+            continue;
+        impl_->file.section_data(section);
+        view.transactions(
+            query,
+            [&](const auto& tx) {
+                if (!tx.child_blocks.empty())
+                    impl_->prime_owner(tx);
+                running = visit(tx);
+                return running;
+            },
+            [&](std::uint32_t page_index, const TransactionPage& page) -> std::optional<Bytes> {
+                if (!query.generator || view.generators().size() == 1)
+                    return view.read_page(page);
+                const ReadCache<std::vector<GeneratorId>>::Key key{section.block_number,
+                                                                   page_index};
+                auto cached = impl_->selection.get(key);
+                if (cached && !std::binary_search(cached->begin(), cached->end(), *query.generator))
+                    return {};
+                auto raw = view.read_page(page);
+                if (!cached) {
+                    auto ids = std::make_shared<const std::vector<GeneratorId>>(
+                        view.page_generators(raw, page));
+                    const bool selected =
+                        std::binary_search(ids->begin(), ids->end(), *query.generator);
+                    // Reserve room for cache nodes and shared-vector bookkeeping.
+                    impl_->selection.insert(key, ids, ids->capacity() * sizeof(GeneratorId) + 256);
+                    if (!selected)
+                        return {};
+                }
+                return raw;
+            });
+        if (!running)
+            return;
+    }
 }
 
 void Reader::records(RecordQuery query,
@@ -387,6 +433,131 @@ std::optional<RecordRef> Reader::lookup(RecordId id) const {
         }
     }
     return {};
+}
+
+void Reader::lookup_many(std::span<const RecordId> ids,
+                         const std::function<bool(std::size_t, const RecordRef&)>& visit,
+                         bool detail) const {
+    std::map<RecordId, std::vector<std::size_t>> requests;
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        if (ids[i])
+            requests[ids[i]].push_back(i);
+    bool running = true;
+    const auto deliver = [&](const RecordRef& record) {
+        auto found = requests.find(record.id());
+        if (found == requests.end())
+            return true;
+        auto indexes = std::move(found->second);
+        requests.erase(found);
+        for (auto index : indexes) {
+            running = visit(index, record);
+            if (!running)
+                return false;
+        }
+        return true;
+    };
+    auto& file = impl_->file;
+    const auto selected_ids = [&] {
+        std::vector<RecordId> selected;
+        selected.reserve(requests.size());
+        for (const auto& [id, indexes] : requests)
+            selected.push_back(id);
+        return selected;
+    };
+    for (bool embedded : {false, true}) {
+        auto selected = selected_ids();
+        if (selected.empty())
+            return;
+        for (const auto& section : file.sections()) {
+            if (section.kind != 5)
+                continue;
+            const auto& block = *file.transaction_block(section.block_number);
+            const auto& b = block.bounds();
+            auto first = embedded ? b.min_embedded : b.min_id;
+            auto last = embedded ? b.max_embedded : b.max_id;
+            auto begin = std::lower_bound(selected.begin(), selected.end(), first);
+            auto end = std::upper_bound(begin, selected.end(), last);
+            if (begin == end)
+                continue;
+            file.section_data(section);
+            block.lookup_ids(
+                std::span(begin, end), embedded, embedded || detail, [&](const Transaction& tx) {
+                    auto owner = std::make_shared<const Transaction>(tx);
+                    if (!embedded)
+                        return deliver(RecordRef(owner, file.generators()[tx.generator].kind));
+                    for (std::size_t i = 0; i < tx.events.size(); ++i)
+                        if (requests.contains(tx.events[i].id) &&
+                            !deliver(RecordRef(RecordRef::Embedded{owner, i},
+                                               RecordKind::embedded_event)))
+                            return false;
+                    for (std::size_t i = 0; i < tx.stages.size(); ++i)
+                        if (requests.contains(tx.stages[i].id) &&
+                            !deliver(RecordRef(RecordRef::Embedded{owner, i},
+                                               RecordKind::embedded_stage)))
+                            return false;
+                    return true;
+                });
+            if (!running || requests.empty())
+                return;
+        }
+        if (!embedded) {
+            selected = selected_ids();
+            for (const auto& section : file.sections()) {
+                if (section.kind != 9)
+                    continue;
+                const auto& block = *file.record_block(section.block_number);
+                auto begin = std::lower_bound(selected.begin(), selected.end(), block.min_id());
+                auto end = std::upper_bound(begin, selected.end(), block.max_id());
+                if (begin == end)
+                    continue;
+                file.section_data(section);
+                block.query(
+                    {},
+                    [&](const LocatedRecord& record) {
+                        return deliver(RecordRef(std::make_shared<const LocatedRecord>(record),
+                                                 file.generators()[record.generator].kind));
+                    },
+                    {}, {}, std::span(begin, end));
+                if (!running || requests.empty())
+                    return;
+            }
+        }
+    }
+}
+
+void Reader::expand_locations(
+    std::span<const OwnerLocator> owners,
+    const std::function<void(std::size_t, const LocatedRecord&)>& visit,
+    const std::function<void(std::size_t, std::uint64_t)>& missing) const {
+    std::map<std::uint64_t, std::map<RecordId, std::vector<std::size_t>>> requests;
+    for (std::size_t index = 0; index < owners.size(); ++index)
+        for (auto block : owners[index].blocks)
+            requests[block][owners[index].id].push_back(index);
+    for (const auto& [number, parents] : requests) {
+        auto section = impl_->file.block(number);
+        if (!section) {
+            for (const auto& [parent, indexes] : parents)
+                for (auto index : indexes)
+                    missing(index, number);
+            continue;
+        }
+        require(section->kind == 9, "located child locator references wrong block kind");
+        impl_->file.section_data(*section);
+        std::vector<RecordId> ids;
+        for (const auto& [parent, indexes] : parents)
+            ids.push_back(parent);
+        std::set<RecordId> found;
+        impl_->file.record_block(number)->query(
+            {.generator = {}, .parent = {}, .include_logs = false},
+            [&](const auto& record) {
+                found.insert(record.parent);
+                for (auto index : parents.at(record.parent))
+                    visit(index, record);
+                return true;
+            },
+            [&](std::uint32_t page) { return impl_->located_page(number, page); }, ids);
+        require(found.size() == parents.size(), "located child block has no matching child");
+    }
 }
 
 Expansion Reader::expand(RecordId id) const {
@@ -669,7 +840,8 @@ ValidationReport Reader::validate() const {
 
 CacheStats Reader::cache_stats() const {
     auto& p = *impl_;
-    return {p.cache.size(), p.cache_bytes, p.located_pages.size(), p.located_pages.bytes()};
+    return {p.cache.size(),          p.cache_bytes,      p.located_pages.size(),
+            p.located_pages.bytes(), p.selection.size(), p.selection.bytes()};
 }
 
 void Reader::clear_cache() const {
@@ -680,6 +852,7 @@ void Reader::clear_cache() const {
         p.order.clear();
         p.cache_bytes = 0;
         p.located_pages.clear();
+        p.selection.clear();
     }
     p.file.waveform().clear_cache();
 }

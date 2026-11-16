@@ -104,6 +104,14 @@ fn extend(minimum: &mut u64, maximum: &mut u64, value: u64, first: bool) {
 }
 
 impl TransactionBounds {
+    fn without_embedded_ids(self) -> Self {
+        Self {
+            min_embedded: 0,
+            max_embedded: 0,
+            ..self
+        }
+    }
+
     fn add_embedded(&mut self, id: RecordId) {
         let first = self.max_embedded == 0;
         extend(&mut self.min_embedded, &mut self.max_embedded, id, first);
@@ -322,6 +330,14 @@ impl Default for TransactionQuery {
 }
 
 impl TransactionQuery {
+    fn filters_owners(self) -> bool {
+        self.generator.is_some()
+            || self.parent.is_some()
+            || self.id.is_some()
+            || self.begin != 0
+            || self.end != u64::MAX
+    }
+
     fn matches(self, tx: &Transaction) -> bool {
         self.matches_owner(tx)
             && self.embedded_id.is_none_or(|id| {
@@ -861,50 +877,221 @@ impl<'a> TransactionBlockView<'a> {
         relation: &mut impl FnMut(Relation) -> bool,
         query: Option<TransactionQuery>,
     ) -> Result<bool> {
+        let raw = self.read_page(page)?;
+        self.decode_raw_page(&raw, page, tx, relation, query)
+    }
+
+    pub(crate) fn read_page(&self, page: &TransactionPage) -> Result<Vec<u8>> {
         let start = page.blob_offset as usize;
-        let raw = wire::decompress(
+        wire::decompress(
             &self.blobs[start..start + page.blob_length as usize],
             page.raw_length as usize,
-        )?;
+        )
+    }
+
+    pub(crate) fn page_generators(
+        &self,
+        raw: &[u8],
+        page: &TransactionPage,
+    ) -> Result<Vec<GeneratorId>> {
+        let mut present = vec![false; self.directory.ids.len()];
+        let mut mark = |local: u64| -> Result<()> {
+            *present
+                .get_mut(
+                    usize::try_from(local)
+                        .map_err(|_| Error::Corrupt("invalid local generator index"))?,
+                )
+                .ok_or(Error::Corrupt("invalid local generator index"))? = true;
+            Ok(())
+        };
         if raw.first() == Some(&2) {
-            if page.bounds.relations != 0 {
-                return Err(Error::Corrupt("scalar page contains relations"));
+            let mut cursor = Cursor::new(raw);
+            cursor.byte()?;
+            let datatype = cursor.u32()?;
+            let words = self
+                .types
+                .get(datatype)?
+                .unsigned_words()
+                .ok_or(Error::Corrupt("invalid scalar page datatype"))?;
+            if words > 256 || words * 8 > self.max_payload_bytes {
+                return Err(Error::Corrupt("invalid scalar page schema"));
             }
-            let mut bounds = TransactionBounds::default();
-            let mut previous = 0;
-            let mut error = None;
-            let complete = scalar::decode(
-                &raw,
-                self.types,
-                self.generators,
-                &self.directory.ids,
-                page.bounds.transactions,
-                self.max_payload_bytes,
-                |record| {
-                    if record.id <= previous {
-                        error = Some(Error::Corrupt("unordered scalar IDs"));
-                        return false;
-                    }
-                    previous = record.id;
-                    bounds.add_transaction(&record);
-                    query.is_some_and(|q| !q.matches(&record)) || tx(record)
-                },
-            )?;
-            if let Some(error) = error {
-                return Err(error);
+            let count = cursor.u32()? as usize;
+            if count == 0 || count as u64 != page.bounds.transactions || count > raw.len() {
+                return Err(Error::Corrupt("invalid scalar page count"));
             }
-            if complete && bounds != page.bounds {
-                return Err(Error::Corrupt("scalar page bounds disagree"));
+            let mut generators = &[][..];
+            let mut width = 0;
+            for column in 0..2 {
+                width = cursor.byte()? as usize;
+                if width > 8 {
+                    return Err(Error::Corrupt("invalid scalar column width"));
+                }
+                let bytes = cursor.take(
+                    width
+                        .checked_mul(count)
+                        .ok_or(Error::Corrupt("scalar plane size overflow"))?,
+                )?;
+                if width != 0 && bytes[bytes.len() - count..].iter().all(|byte| *byte == 0) {
+                    return Err(Error::Corrupt("noncanonical scalar column width"));
+                }
+                if column == 1 {
+                    generators = bytes;
+                }
             }
-            Ok(complete)
+            for row in 0..count {
+                let mut local = 0u64;
+                for byte in 0..width {
+                    local |= u64::from(generators[byte * count + row]) << (byte * 8);
+                }
+                mark(local)?;
+            }
         } else {
-            page::decode(&raw, page.bounds, self, tx, relation, query)
+            let columns = wire::unpack_columns::<33>(raw)?;
+            let mut local_ids = Cursor::new(columns[1]);
+            for _ in 0..page.bounds.transactions {
+                mark(local_ids.var()?)?;
+            }
+            local_ids.done()?;
         }
+        Ok(self
+            .directory
+            .ids
+            .iter()
+            .zip(present)
+            .filter_map(|(&id, present)| present.then_some(id))
+            .collect())
+    }
+
+    fn decode_scalar_page<const IDS: bool>(
+        &self,
+        raw: &[u8],
+        page: &TransactionPage,
+        mut visit: impl FnMut(Transaction) -> bool,
+        query: Option<TransactionQuery>,
+        ids: &[RecordId],
+    ) -> Result<bool> {
+        if page.bounds.relations != 0 {
+            return Err(Error::Corrupt("scalar page contains relations"));
+        }
+        let mut bounds = TransactionBounds::default();
+        let mut previous = 0;
+        let mut error = None;
+        let accept = |record: Transaction| {
+            if record.id <= previous {
+                error = Some(Error::Corrupt("unordered scalar IDs"));
+                return false;
+            }
+            previous = record.id;
+            bounds.add_transaction(&record);
+            (IDS && ids.binary_search(&record.id).is_err())
+                || query.is_some_and(|query| !query.matches(&record))
+                || visit(record)
+        };
+        let complete = if query.is_some_and(TransactionQuery::filters_owners) {
+            scalar::decode::<true, IDS>(raw, page.bounds.transactions, self, accept, query, ids)
+        } else {
+            scalar::decode::<false, IDS>(raw, page.bounds.transactions, self, accept, None, ids)
+        }?;
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if complete && bounds != page.bounds {
+            return Err(Error::Corrupt("scalar page bounds disagree"));
+        }
+        Ok(complete)
+    }
+
+    fn decode_raw_page(
+        &self,
+        raw: &[u8],
+        page: &TransactionPage,
+        tx: &mut impl FnMut(Transaction) -> bool,
+        relation: &mut impl FnMut(Relation) -> bool,
+        query: Option<TransactionQuery>,
+    ) -> Result<bool> {
+        if raw.len() != page.raw_length as usize {
+            return Err(Error::Corrupt("loaded transaction page length mismatch"));
+        }
+        if raw.first() == Some(&2) {
+            self.decode_scalar_page::<false>(raw, page, tx, query, &[])
+        } else {
+            page::decode::<false, true>(raw, page.bounds, self, tx, relation, query, &[])
+        }
+    }
+
+    pub(crate) fn lookup_ids<const DETAIL: bool>(
+        &self,
+        ids: &[u64],
+        embedded: bool,
+        mut visit: impl FnMut(Transaction) -> bool,
+    ) -> Result<()> {
+        let mut decoder = crate::codec::Decompressor::new();
+        for page in &self.directory.pages {
+            let bounds = page.bounds;
+            let (first, last) = if embedded {
+                (bounds.min_embedded, bounds.max_embedded)
+            } else {
+                (bounds.min_id, bounds.max_id)
+            };
+            let selected = crate::records::id_range(ids, first, last);
+            if selected.is_empty() {
+                continue;
+            }
+            let start = page.blob_offset as usize;
+            let raw = crate::wire::decompress_with(
+                &self.blobs[start..start + page.blob_length as usize],
+                page.raw_length as usize,
+                &mut decoder,
+            )?;
+            if !embedded
+                && raw.first() != Some(&2)
+                && !page::contains_owner(&raw, bounds.transactions, selected)?
+            {
+                continue;
+            }
+            let owner_ids;
+            let selected = if embedded {
+                owner_ids = page::embedded_owners(&raw, bounds.transactions, selected)?;
+                owner_ids.as_slice()
+            } else {
+                selected
+            };
+            if selected.is_empty() {
+                continue;
+            }
+            let complete = if raw.first() == Some(&2) {
+                self.decode_scalar_page::<true>(&raw, page, &mut visit, None, selected)?
+            } else {
+                page::decode::<true, DETAIL>(
+                    &raw,
+                    bounds,
+                    self,
+                    &mut visit,
+                    &mut |_| true,
+                    None,
+                    selected,
+                )?
+            };
+            if !complete {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     pub fn transactions(
         &self,
         query: TransactionQuery,
+        mut visit: impl FnMut(Transaction) -> bool,
+    ) -> Result<()> {
+        self.transactions_with_pages(query, |_, page| self.read_page(page).map(Some), &mut visit)
+    }
+
+    pub(crate) fn transactions_with_pages(
+        &self,
+        query: TransactionQuery,
+        mut load_page: impl FnMut(u32, &TransactionPage) -> Result<Option<Vec<u8>>>,
         mut visit: impl FnMut(Transaction) -> bool,
     ) -> Result<()> {
         if query.begin > query.end {
@@ -913,7 +1100,7 @@ impl<'a> TransactionBlockView<'a> {
         if !self.directory.matches(query) {
             return Ok(());
         }
-        for page in &self.directory.pages {
+        for (index, page) in self.directory.pages.iter().enumerate() {
             let bounds = page.bounds;
             if bounds.transactions == 0
                 || bounds.begin > query.end
@@ -930,7 +1117,10 @@ impl<'a> TransactionBlockView<'a> {
             {
                 continue;
             }
-            if !self.decode_page(page, &mut visit, &mut |_| true, Some(query))? {
+            let Some(raw) = load_page(index as u32, page)? else {
+                continue;
+            };
+            if !self.decode_raw_page(&raw, page, &mut visit, &mut |_| true, Some(query))? {
                 return Ok(());
             }
         }

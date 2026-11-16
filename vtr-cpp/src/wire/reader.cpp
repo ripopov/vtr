@@ -1,5 +1,6 @@
 #include "containers.h"
 #include "format.h"
+#include <atomic>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -95,6 +96,7 @@ struct Reader::Impl {
     mutable HashMap<Id, std::shared_ptr<const SignalData>> history_cache;
     mutable std::vector<Time> all_times;
     mutable bool times_loaded = false;
+    mutable std::unique_ptr<std::atomic_bool[]> verified;
 
     explicit Impl(const std::string& path, ReaderOptions options)
         : file(path), verify_crc(options.verify_crc) {
@@ -169,6 +171,8 @@ struct Reader::Impl {
             }
             stats.recovered_dropped = file.size - off;
         }
+        if (verify_crc)
+            verified = std::make_unique<std::atomic_bool[]>(sections.size());
         bool have_meta = false;
         std::vector<Id> previous_dirty;
         for (auto& s : sections) {
@@ -368,10 +372,29 @@ struct Reader::Impl {
 
     View payload(const Section& s, bool force_crc = false) const {
         auto p = unchecked_payload(s);
-        auto crc = load<std::uint32_t>(file.slice(s.offset + 16, 4));
-        require(!(verify_crc || force_crc) || !crc || checksum(p) == crc,
-                "section checksum mismatch", ErrorCode::corrupt_data);
+        if (verify_crc || force_crc)
+            verify_payload(s, p, force_crc);
         return p;
+    }
+
+    // Outlining verification preserves the inlined fast path for unchecked reads.
+    __attribute__((noinline)) void verify_payload(const Section& s, View p, bool force_crc) const {
+        std::atomic_bool* checked = nullptr;
+        if (!force_crc && verified) {
+            auto found = std::lower_bound(
+                sections.begin(), sections.end(), s.offset,
+                [](const auto& entry, auto offset) { return entry.offset < offset; });
+            if (found != sections.end() && found->offset == s.offset && found->length == s.length)
+                checked = &verified[found - sections.begin()];
+        }
+        if (force_crc || !checked || !checked->load(std::memory_order_relaxed)) {
+            auto crc = load<std::uint32_t>(file.slice(s.offset + 16, 4));
+            require(!crc || checksum(p) == crc, "section checksum mismatch",
+                    ErrorCode::corrupt_data);
+            // Mapped recording bytes must remain immutable for the reader's lifetime.
+            if (checked)
+                checked->store(true, std::memory_order_relaxed);
+        }
     }
 
     void range(Time begin, Time end) {

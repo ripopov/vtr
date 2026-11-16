@@ -192,13 +192,14 @@ impl<'a> Encoder<'a> {
     }
 }
 
-pub(super) fn decode(
+pub(super) fn decode<const IDS: bool, const DETAIL: bool>(
     raw: &[u8],
     expected: TransactionBounds,
     view: &TransactionBlockView<'_>,
     visit_tx: &mut impl FnMut(Transaction) -> bool,
     visit_relation: &mut impl FnMut(Relation) -> bool,
     query: Option<TransactionQuery>,
+    ids: &[u64],
 ) -> Result<bool> {
     let columns = wire::unpack_columns::<33>(raw)?;
     let mut metadata = columns.map(Cursor::new);
@@ -227,6 +228,7 @@ pub(super) fn decode(
     let mut previous_stage = 0u64;
     let mut previous_begin = 0u64;
     let mut actual = TransactionBounds::default();
+    let mut selected = ids.iter().peekable();
     for index in 0..expected.transactions {
         let id = previous_id.wrapping_add(unzigzag(metadata[0].var()?) as u64);
         let local = metadata[1].var()?;
@@ -238,6 +240,7 @@ pub(super) fn decode(
                     .map_err(|_| Error::Corrupt("invalid local generator index"))?,
             )
             .ok_or_else(|| Error::corrupt("invalid local generator index"))?;
+        let declaration = view.generators.get(generator)?;
         let begin = previous_begin.wrapping_add(unzigzag(metadata[2].var()?) as u64);
         let end = begin
             .checked_add(metadata[3].var()?)
@@ -257,8 +260,13 @@ pub(super) fn decode(
             span_kind: classification >> 4,
             ..Transaction::default()
         };
-        let retain = query.is_none_or(|q| q.matches_owner(&tx));
-        let declaration = view.generators.get(generator)?;
+        if IDS {
+            while selected.peek().is_some_and(|wanted| **wanted < id) {
+                selected.next();
+            }
+        }
+        let retain = query.is_none_or(|q| q.matches_owner(&tx))
+            && (!IDS || selected.peek().is_some_and(|wanted| **wanted == id));
         if retain {
             tx.attributes = attributes.read()?;
         } else {
@@ -271,25 +279,29 @@ pub(super) fn decode(
         if count > metadata[15].remaining() as u64 || count > metadata[31].remaining() as u64 {
             return Err(Error::Corrupt("invalid embedded event count"));
         }
-        for _ in 0..count {
-            let time = begin.wrapping_add(unzigzag(metadata[14].var()?) as u64);
-            let name = metadata[15].id()?;
-            let event_id = previous_event.wrapping_add(unzigzag(metadata[31].var()?) as u64);
-            previous_event = event_id;
-            if event_id <= id || u64::from(name) >= view.directory.strings {
-                return Err(Error::Corrupt("invalid embedded event"));
+        if DETAIL {
+            for _ in 0..count {
+                let time = begin.wrapping_add(unzigzag(metadata[14].var()?) as u64);
+                let name = metadata[15].id()?;
+                let event_id = previous_event.wrapping_add(unzigzag(metadata[31].var()?) as u64);
+                previous_event = event_id;
+                if event_id <= id || u64::from(name) >= view.directory.strings {
+                    return Err(Error::Corrupt("invalid embedded event"));
+                }
+                actual.add_embedded(event_id);
+                if retain {
+                    tx.events.push(EmbeddedEvent {
+                        id: event_id,
+                        time,
+                        name,
+                        attributes: attributes.read()?,
+                    });
+                } else {
+                    attributes.skip()?;
+                }
             }
-            actual.add_embedded(event_id);
-            if retain {
-                tx.events.push(EmbeddedEvent {
-                    id: event_id,
-                    time,
-                    name,
-                    attributes: attributes.read()?,
-                });
-            } else {
-                attributes.skip()?;
-            }
+        } else {
+            attributes.skip_many(count)?;
         }
         let count = metadata[16].var()?;
         if declaration.kind == crate::RecordKind::Clock && count != 0 {
@@ -298,32 +310,36 @@ pub(super) fn decode(
         if count > metadata[17].remaining() as u64 || count > metadata[32].remaining() as u64 {
             return Err(Error::Corrupt("invalid embedded stage count"));
         }
-        for _ in 0..count {
-            let name = metadata[17].id()?;
-            let lane = metadata[18].id()?;
-            let start = begin.wrapping_add(unzigzag(metadata[19].var()?) as u64);
-            let finish = super::time::stage_end(&mut metadata[20], start)?;
-            let stage_id = previous_stage.wrapping_add(unzigzag(metadata[32].var()?) as u64);
-            previous_stage = stage_id;
-            if stage_id <= id
-                || u64::from(name) >= view.directory.strings
-                || u64::from(lane) >= view.directory.strings
-            {
-                return Err(Error::Corrupt("invalid embedded stage"));
+        if DETAIL {
+            for _ in 0..count {
+                let name = metadata[17].id()?;
+                let lane = metadata[18].id()?;
+                let start = begin.wrapping_add(unzigzag(metadata[19].var()?) as u64);
+                let finish = super::time::stage_end(&mut metadata[20], start)?;
+                let stage_id = previous_stage.wrapping_add(unzigzag(metadata[32].var()?) as u64);
+                previous_stage = stage_id;
+                if stage_id <= id
+                    || u64::from(name) >= view.directory.strings
+                    || u64::from(lane) >= view.directory.strings
+                {
+                    return Err(Error::Corrupt("invalid embedded stage"));
+                }
+                actual.add_embedded(stage_id);
+                if retain {
+                    tx.stages.push(EmbeddedStage {
+                        id: stage_id,
+                        name,
+                        lane,
+                        begin: start,
+                        end: finish,
+                        attributes: attributes.read()?,
+                    });
+                } else {
+                    attributes.skip()?;
+                }
             }
-            actual.add_embedded(stage_id);
-            if retain {
-                tx.stages.push(EmbeddedStage {
-                    id: stage_id,
-                    name,
-                    lane,
-                    begin: start,
-                    end: finish,
-                    attributes: attributes.read()?,
-                });
-            } else {
-                attributes.skip()?;
-            }
+        } else {
+            attributes.skip_many(count)?;
         }
         if retain {
             tx.payload = arguments.read(view.types, declaration.payload_type)?;
@@ -346,11 +362,11 @@ pub(super) fn decode(
             block = block
                 .checked_add(delta)
                 .ok_or_else(|| Error::corrupt("located block delta overflow"))?;
-            if retain {
+            if retain && DETAIL {
                 tx.child_blocks.push(block);
             }
         }
-        validate_transaction(&tx, view.generators.get(generator)?, view.directory.strings)?;
+        validate_transaction(&tx, declaration, view.directory.strings)?;
         if index != 0 && previous_id >= id {
             return Err(Error::Corrupt("unordered transaction IDs"));
         }
@@ -371,12 +387,19 @@ pub(super) fn decode(
     )? {
         return Ok(false);
     }
-    for column in metadata {
-        column.done()?;
+    for (index, column) in metadata.into_iter().enumerate() {
+        if DETAIL || ![14, 15, 17, 18, 19, 20, 31, 32].contains(&index) {
+            column.done()?;
+        }
     }
     attributes.done()?;
     arguments.done()?;
-    if actual != expected {
+    let matches = if DETAIL {
+        actual == expected
+    } else {
+        actual.without_embedded_ids() == expected.without_embedded_ids()
+    };
+    if !matches {
         return Err(Error::Corrupt("decoded transaction page bounds disagree"));
     }
     Ok(true)
@@ -471,4 +494,75 @@ pub(super) fn relations(
         return Err(Error::Corrupt("decoded relation page bounds disagree"));
     }
     Ok(true)
+}
+
+/// Read embedded-to-owner membership without touching attributes or arguments.
+pub(super) fn embedded_owners(raw: &[u8], expected: u64, ids: &[u64]) -> Result<Vec<u64>> {
+    let columns = wire::unpack_columns::<33>(raw)?;
+    let mut owners = Cursor::new(columns[0]);
+    let mut events = Cursor::new(columns[13]);
+    let mut stages = Cursor::new(columns[16]);
+    let mut event_ids = Cursor::new(columns[31]);
+    let mut stage_ids = Cursor::new(columns[32]);
+    if expected > columns[0].len() as u64 {
+        return Err(Error::Corrupt("invalid embedded owner count"));
+    }
+    let mut owner = 0u64;
+    let mut event = 0u64;
+    let mut stage = 0u64;
+    let mut selected = Vec::new();
+    for _ in 0..expected {
+        let previous = owner;
+        owner = owner.wrapping_add(unzigzag(owners.var()?) as u64);
+        if owner <= previous {
+            return Err(Error::Corrupt("unordered embedded owners"));
+        }
+        let mut retain = false;
+        for (count, cursor, id) in [
+            (events.var()?, &mut event_ids, &mut event),
+            (stages.var()?, &mut stage_ids, &mut stage),
+        ] {
+            if count > cursor.remaining() as u64 {
+                return Err(Error::Corrupt("invalid embedded count"));
+            }
+            for _ in 0..count {
+                *id = id.wrapping_add(unzigzag(cursor.var()?) as u64);
+                if *id <= owner {
+                    return Err(Error::Corrupt("invalid embedded identifier"));
+                }
+                retain |= ids.binary_search(id).is_ok();
+            }
+        }
+        if retain {
+            selected.push(owner);
+        }
+    }
+    for cursor in [owners, events, stages, event_ids, stage_ids] {
+        cursor.done()?;
+    }
+    Ok(selected)
+}
+
+pub(super) fn contains_owner(raw: &[u8], count: u64, ids: &[u64]) -> Result<bool> {
+    let columns = wire::unpack_columns::<33>(raw)?;
+    let mut cursor = Cursor::new(columns[0]);
+    if count > columns[0].len() as u64 {
+        return Err(Error::Corrupt("invalid owner count"));
+    }
+    let mut wanted = ids.iter().peekable();
+    let mut id = 0u64;
+    let mut found = false;
+    for _ in 0..count {
+        let previous = id;
+        id = id.wrapping_add(unzigzag(cursor.var()?) as u64);
+        if id <= previous {
+            return Err(Error::Corrupt("unordered transaction IDs"));
+        }
+        while wanted.peek().is_some_and(|wanted| **wanted < id) {
+            wanted.next();
+        }
+        found |= wanted.peek().is_some_and(|wanted| **wanted == id);
+    }
+    cursor.done()?;
+    Ok(found)
 }

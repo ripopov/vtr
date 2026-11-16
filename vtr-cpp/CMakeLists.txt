@@ -58,6 +58,10 @@ if(BUILD_TESTING)
     target_link_libraries(vtr_api_test PRIVATE vtr)
     add_test(NAME typed_public_api COMMAND vtr_api_test ${CMAKE_CURRENT_BINARY_DIR}/api-fixtures)
     set_tests_properties(typed_public_api PROPERTIES TIMEOUT 120)
+    add_executable(vtr_reader_selection_test tests/reader_selection_test.cpp)
+    target_link_libraries(vtr_reader_selection_test PRIVATE vtr)
+    add_test(NAME reader_selection_and_batch_expansion COMMAND vtr_reader_selection_test
+        ${CMAKE_CURRENT_BINARY_DIR}/reader-selection-fixtures)
     add_executable(vtr_printf_test tests/printf_test.cpp)
     target_link_libraries(vtr_printf_test PRIVATE vtr)
     add_test(NAME printf_log_formatting COMMAND vtr_printf_test

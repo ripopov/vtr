@@ -38,14 +38,8 @@ void add_embedded(TransactionBounds& bounds, RecordId id) {
     extend(bounds.min_embedded, bounds.max_embedded, id, bounds.max_embedded == 0);
 }
 
-bool matches_owner(TransactionQuery query, const Transaction& tx) {
-    return tx.begin <= query.end && tx.end >= query.begin &&
-           (!query.generator || *query.generator == tx.generator) &&
-           (!query.parent || *query.parent == tx.parent) && (!query.id || *query.id == tx.id);
-}
-
 bool matches_query(TransactionQuery query, const Transaction& tx) {
-    return matches_owner(query, tx) &&
+    return query.matches_owner(tx) &&
            (!query.embedded_id ||
             std::any_of(tx.events.begin(), tx.events.end(),
                         [&](const auto& event) { return event.id == *query.embedded_id; }) ||
@@ -53,7 +47,7 @@ bool matches_query(TransactionQuery query, const Transaction& tx) {
                         [&](const auto& stage) { return stage.id == *query.embedded_id; }));
 }
 
-void add(TransactionBounds& b, const Transaction& tx) {
+void add_owner(TransactionBounds& b, const Transaction& tx) {
     bool first = b.transactions++ == 0;
     extend(b.min_id, b.max_id, tx.id, first);
     if (first) {
@@ -66,6 +60,10 @@ void add(TransactionBounds& b, const Transaction& tx) {
     if (tx.parent) {
         extend(b.min_parent, b.max_parent, tx.parent, b.max_parent == 0);
     }
+}
+
+void add(TransactionBounds& b, const Transaction& tx) {
+    add_owner(b, tx);
     for (const auto& event : tx.events) {
         extend(b.min_embedded, b.max_embedded, event.id, b.max_embedded == 0);
     }
@@ -153,6 +151,12 @@ bool equal(const TransactionBounds& a, const TransactionBounds& b) {
     return a == b;
 }
 
+TransactionBounds without_embedded_ids(TransactionBounds bounds) {
+    bounds.min_embedded = 0;
+    bounds.max_embedded = 0;
+    return bounds;
+}
+
 void valid_attrs(std::span<const vtr::detail::wire::Attribute> attrs, std::uint64_t strings) {
     d::validate_attrs(attrs);
     for (const auto& attr : attrs) {
@@ -161,8 +165,12 @@ void valid_attrs(std::span<const vtr::detail::wire::Attribute> attrs, std::uint6
     }
 }
 
+inline bool valid_identity_and_classification(const Transaction& tx) {
+    return tx.id && tx.parent < tx.id && tx.status <= 4 && tx.span_kind <= 5;
+}
+
 void valid_shape(const Transaction& tx, const Generator& generator, std::uint64_t strings) {
-    require(tx.id && tx.parent < tx.id && tx.end >= tx.begin && tx.status <= 4 && tx.span_kind <= 5,
+    require(valid_identity_and_classification(tx) && tx.end >= tx.begin,
             "invalid transaction identity/time/classification");
     require(generator.kind == RecordKind::ordinary || generator.kind == RecordKind::clock,
             "invalid transaction generator kind");
@@ -971,27 +979,104 @@ bool TransactionBlockView::decode_page(const TransactionPage& page,
                                        const std::function<bool(const Transaction&)>& visit_tx,
                                        const std::function<bool(const Relation&)>& visit_relation,
                                        std::optional<TransactionQuery> query) const {
+    auto raw = read_page(page);
+    return decode_raw_page(raw, page, visit_tx, visit_relation, query);
+}
+
+Bytes TransactionBlockView::read_page(const TransactionPage& page) const {
     auto raw = d::decompress(blobs_.subspan(page.blob_offset, page.blob_length));
+    require(raw.size() == page.raw_length, "transaction page raw length mismatch");
+    return raw;
+}
+
+std::vector<GeneratorId> TransactionBlockView::page_generators(View raw,
+                                                               const TransactionPage& page) const {
+    std::vector<bool> present(generator_ids_.size());
+    const auto mark = [&](std::uint64_t local) {
+        require(local < present.size(), "invalid local generator index");
+        present[local] = true;
+    };
+    if (!raw.empty() && raw[0] == 2) {
+        Cursor cursor(raw);
+        cursor.byte();
+        auto type = cursor.fixed<std::uint32_t>();
+        const auto& schema = types_[type];
+        require(schema.unsigned_words && schema.fixed_size && *schema.fixed_size <= 2048 &&
+                    *schema.fixed_size <= max_payload_bytes_,
+                "invalid scalar page datatype");
+        auto count = cursor.fixed<std::uint32_t>();
+        require(count && count == page.transactions && count <= raw.size(),
+                "invalid scalar page count");
+        View generators;
+        unsigned width = 0;
+        for (unsigned column = 0; column < 2; ++column) {
+            width = cursor.byte();
+            require(width <= 8, "invalid scalar column width");
+            require(!width || count <= cursor.data.size() / width, "scalar plane size overflow");
+            auto bytes = cursor.take(std::size_t(width) * count);
+            require(!width || std::any_of(bytes.end() - count, bytes.end(),
+                                          [](auto byte) { return byte != 0; }),
+                    "noncanonical scalar column width");
+            if (column == 1)
+                generators = bytes;
+        }
+        for (std::size_t row = 0; row < count; ++row) {
+            std::uint64_t local = 0;
+            for (unsigned byte = 0; byte < width; ++byte)
+                local |= std::uint64_t(generators[std::size_t(byte) * count + row]) << (byte * 8);
+            mark(local);
+        }
+    } else {
+        auto columns = d::unpack_columns<33>(raw);
+        for (std::uint64_t row = 0; row < page.transactions; ++row)
+            mark(columns[1].var());
+        columns[1].done();
+    }
+    std::vector<GeneratorId> result;
+    for (std::size_t i = 0; i < present.size(); ++i)
+        if (present[i])
+            result.push_back(generator_ids_[i]);
+    return result;
+}
+
+bool TransactionBlockView::decode_raw_page(
+    View raw, const TransactionPage& page, const std::function<bool(const Transaction&)>& visit_tx,
+    const std::function<bool(const Relation&)>& visit_relation,
+    std::optional<TransactionQuery> query) const {
     require(raw.size() == page.raw_length, "transaction page raw length mismatch");
     if (!raw.empty() && raw[0] == 2) {
         require(!page.relations, "scalar page contains relations");
         TransactionBounds actual;
         RecordId previous = 0;
-        bool complete = scalar_page::decode(
-            raw, types_, generators_, generator_ids_, page.transactions, max_payload_bytes_,
-            [&](const auto& tx) {
-                valid(tx, generators_[tx.generator], string_count_);
-                require(tx.id > previous, "unordered scalar IDs");
-                previous = tx.id;
-                add(actual, tx);
-                return !query || matches_query(*query, tx) ? visit_tx(tx) : true;
-            });
+        // Keep bounds and validation outside the numeric loop to limit register pressure.
+        const auto visit = [&](const auto& tx) __attribute__((noinline)) {
+            require(valid_identity_and_classification(tx),
+                    "invalid scalar identity or classification");
+            require(tx.id > previous, "unordered scalar IDs");
+            previous = tx.id;
+            add_owner(actual, tx);
+            return !query || matches_query(*query, tx) ? visit_tx(tx) : true;
+        };
+        bool complete =
+            query && query->filters_owners()
+                ? scalar_page::decode<true>(raw, types_, generators_, generator_ids_,
+                                            page.transactions, max_payload_bytes_, visit, query)
+                : scalar_page::decode(raw, types_, generators_, generator_ids_, page.transactions,
+                                      max_payload_bytes_, visit);
         if (!complete) {
             return false;
         }
         require(equal(actual, page), "scalar page bounds disagree");
         return true;
     }
+    return decode_general_page<false, true>(raw, page, visit_tx, visit_relation, query, {});
+}
+
+template <bool Selected, bool Detail>
+bool TransactionBlockView::decode_general_page(
+    View raw, const TransactionPage& page, const std::function<bool(const Transaction&)>& visit_tx,
+    const std::function<bool(const Relation&)>& visit_relation,
+    std::optional<TransactionQuery> query, std::span<const RecordId> ids) const {
     auto c = d::unpack_columns<33>(raw);
     std::array<Cursor, 7> attributes;
     for (unsigned i = 6; i <= 12; ++i) {
@@ -1009,6 +1094,7 @@ bool TransactionBlockView::decode_page(const TransactionPage& page,
     TransactionBounds actual;
     require(page.transactions <= c[0].data.size() && page.relations <= c[21].data.size(),
             "invalid page record count");
+    auto selected = ids.begin();
     for (std::uint64_t i = 0; i < page.transactions; ++i) {
         Transaction tx;
         tx.id = previous_id + c[0].signed_bits();
@@ -1025,7 +1111,12 @@ bool TransactionBlockView::decode_page(const TransactionPage& page,
         auto distance = c[5].var();
         require(!distance || distance < tx.id, "invalid transaction parent distance");
         tx.parent = distance ? tx.id - distance : 0;
-        const bool retain = !query || matches_owner(*query, tx);
+        if constexpr (Selected) {
+            while (selected != ids.end() && *selected < tx.id)
+                ++selected;
+        }
+        const bool retain = (!query || query->matches_owner(tx)) &&
+                            (!Selected || (selected != ids.end() && *selected == tx.id));
         const auto& generator = generators_[tx.generator];
         if (retain)
             tx.attributes = d::read_column_attrs(attributes, string_count_, value_count_);
@@ -1035,40 +1126,51 @@ bool TransactionBlockView::decode_page(const TransactionPage& page,
         require(generator.kind != RecordKind::clock || !count, "clock has embedded events");
         require(count <= c[15].data.size() && count <= c[31].data.size(),
                 "invalid embedded event count");
-        for (std::uint64_t j = 0; j < count; ++j) {
-            EmbeddedEvent event;
-            event.time = tx.begin + c[14].signed_bits();
-            event.name = c[15].id();
-            event.id = previous_event + c[31].signed_bits();
-            previous_event = event.id;
-            require(event.id > tx.id && event.name < string_count_, "invalid embedded event");
-            add_embedded(actual, event.id);
-            if (retain) {
-                event.attributes = d::read_column_attrs(attributes, string_count_, value_count_);
-                tx.events.push_back(std::move(event));
-            } else
-                d::skip_column_attrs(attributes, string_count_, value_count_);
+        if constexpr (Detail) {
+            for (std::uint64_t j = 0; j < count; ++j) {
+                EmbeddedEvent event;
+                event.time = tx.begin + c[14].signed_bits();
+                event.name = c[15].id();
+                event.id = previous_event + c[31].signed_bits();
+                previous_event = event.id;
+                require(event.id > tx.id && event.name < string_count_, "invalid embedded event");
+                add_embedded(actual, event.id);
+                if (retain) {
+                    event.attributes =
+                        d::read_column_attrs(attributes, string_count_, value_count_);
+                    tx.events.push_back(std::move(event));
+                } else
+                    d::skip_column_attrs(attributes, string_count_, value_count_);
+            }
+        } else {
+            d::skip_attribute_rows(attributes, count, string_count_, value_count_);
         }
         count = c[16].var();
         require(generator.kind != RecordKind::clock || !count, "clock has embedded stages");
         require(count <= c[17].data.size() && count <= c[32].data.size(),
                 "invalid embedded stage count");
-        for (std::uint64_t j = 0; j < count; ++j) {
-            EmbeddedStage stage;
-            stage.name = c[17].id();
-            stage.lane = c[18].id();
-            stage.begin = tx.begin + c[19].signed_bits();
-            stage.end = read_stage_end(c[20], stage.begin);
-            stage.id = previous_stage + c[32].signed_bits();
-            previous_stage = stage.id;
-            require(stage.id > tx.id && stage.name < string_count_ && stage.lane < string_count_,
-                    "invalid embedded stage");
-            add_embedded(actual, stage.id);
-            if (retain) {
-                stage.attributes = d::read_column_attrs(attributes, string_count_, value_count_);
-                tx.stages.push_back(std::move(stage));
-            } else
-                d::skip_column_attrs(attributes, string_count_, value_count_);
+        if constexpr (Detail) {
+            for (std::uint64_t j = 0; j < count; ++j) {
+                EmbeddedStage stage;
+                stage.name = c[17].id();
+                stage.lane = c[18].id();
+                stage.begin = tx.begin + c[19].signed_bits();
+                stage.end = read_stage_end(c[20], stage.begin);
+                stage.id = previous_stage + c[32].signed_bits();
+                previous_stage = stage.id;
+                require(stage.id > tx.id && stage.name < string_count_ &&
+                            stage.lane < string_count_,
+                        "invalid embedded stage");
+                add_embedded(actual, stage.id);
+                if (retain) {
+                    stage.attributes =
+                        d::read_column_attrs(attributes, string_count_, value_count_);
+                    tx.stages.push_back(std::move(stage));
+                } else
+                    d::skip_column_attrs(attributes, string_count_, value_count_);
+            }
+        } else {
+            d::skip_attribute_rows(attributes, count, string_count_, value_count_);
         }
         if (retain)
             tx.payload = arguments.read(types_, generator.payload_type);
@@ -1082,7 +1184,7 @@ bool TransactionBlockView::decode_page(const TransactionPage& page,
             auto delta = c[30].var();
             require(delta && delta <= UINT64_MAX - block, "invalid located block delta");
             block += delta;
-            if (retain)
+            if (retain && Detail)
                 tx.child_blocks.push_back(block);
         }
         valid(tx, generator, string_count_);
@@ -1098,14 +1200,17 @@ bool TransactionBlockView::decode_page(const TransactionPage& page,
                         visit_relation)) {
         return false;
     }
-    for (const auto& column : c) {
-        column.done();
+    for (std::size_t i = 0; i < c.size(); ++i) {
+        if (Detail || (i != 14 && i != 15 && (i < 17 || i > 20) && i != 31 && i != 32))
+            c[i].done();
     }
     for (unsigned i = 6; i <= 12; ++i) {
         attributes[i - 6].done();
     }
     arguments.done();
-    require(equal(actual, page), "decoded transaction page bounds disagree");
+    const bool matches = Detail ? equal(actual, page)
+                                : equal(without_embedded_ids(actual), without_embedded_ids(page));
+    require(matches, "decoded transaction page bounds disagree");
     return true;
 }
 
@@ -1160,8 +1265,98 @@ bool TransactionBlockView::matches(TransactionQuery query) const {
                                    *query.embedded_id <= bounds_.max_embedded));
 }
 
-void TransactionBlockView::transactions(
-    TransactionQuery query, const std::function<bool(const Transaction&)>& visit) const {
+namespace {
+bool contains_owner(View raw, std::uint64_t count, std::span<const RecordId> ids) {
+    auto c = d::unpack_columns<33>(raw);
+    require(count <= c[0].data.size(), "invalid owner count");
+    RecordId id = 0;
+    bool found = false;
+    auto wanted = ids.begin();
+    for (std::uint64_t i = 0; i < count; ++i) {
+        const auto previous = id;
+        id += c[0].signed_bits();
+        require(id > previous, "unordered transaction IDs");
+        while (wanted != ids.end() && *wanted < id)
+            ++wanted;
+        found |= wanted != ids.end() && *wanted == id;
+    }
+    c[0].done();
+    return found;
+}
+
+std::vector<RecordId> embedded_owners(View raw, std::uint64_t count,
+                                      std::span<const RecordId> ids) {
+    auto c = d::unpack_columns<33>(raw);
+    require(count <= c[0].data.size(), "invalid embedded owner count");
+    RecordId owner = 0, event = 0, stage = 0;
+    std::vector<RecordId> selected;
+    for (std::uint64_t i = 0; i < count; ++i) {
+        const auto previous = owner;
+        owner += c[0].signed_bits();
+        require(owner > previous, "unordered embedded owners");
+        bool retain = false;
+        for (const auto& [counter, column, id] :
+             {std::tuple{13u, 31u, &event}, std::tuple{16u, 32u, &stage}}) {
+            auto n = c[counter].var();
+            require(n <= c[column].data.size(), "invalid embedded count");
+            for (std::uint64_t j = 0; j < n; ++j) {
+                *id += c[column].signed_bits();
+                require(*id > owner, "invalid embedded identifier");
+                retain |= std::binary_search(ids.begin(), ids.end(), *id);
+            }
+        }
+        if (retain)
+            selected.push_back(owner);
+    }
+    for (auto index : {0u, 13u, 16u, 31u, 32u})
+        c[index].done();
+    return selected;
+}
+} // namespace
+
+void TransactionBlockView::lookup_ids(std::span<const RecordId> ids, bool embedded, bool detail,
+                                      const std::function<bool(const Transaction&)>& visit) const {
+    for (const auto& page : pages_) {
+        const auto first = embedded ? page.min_embedded : page.min_id;
+        const auto last = embedded ? page.max_embedded : page.max_id;
+        auto begin = std::lower_bound(ids.begin(), ids.end(), first);
+        auto end = std::upper_bound(begin, ids.end(), last);
+        if (begin == end)
+            continue;
+        auto selected = std::span(begin, end);
+        auto raw = read_page(page);
+        if (!embedded && raw[0] != 2 && !contains_owner(raw, page.transactions, selected))
+            continue;
+        std::vector<RecordId> owners;
+        if (embedded) {
+            owners = embedded_owners(raw, page.transactions, selected);
+            selected = owners;
+        }
+        if (selected.empty())
+            continue;
+        auto ignore = [](const Relation&) { return true; };
+        bool complete;
+        if (raw[0] == 2) {
+            complete = decode_raw_page(raw, page,
+                                       [&](const auto& tx) {
+                                           return !std::binary_search(selected.begin(),
+                                                                      selected.end(), tx.id) ||
+                                                  visit(tx);
+                                       },
+                                       ignore, {});
+        } else if (detail) {
+            complete = decode_general_page<true, true>(raw, page, visit, ignore, {}, selected);
+        } else {
+            complete = decode_general_page<true, false>(raw, page, visit, ignore, {}, selected);
+        }
+        if (!complete)
+            return;
+    }
+}
+
+void TransactionBlockView::transactions(TransactionQuery query,
+                                        const std::function<bool(const Transaction&)>& visit,
+                                        const PageLoader& load_page) const {
     require(query.begin <= query.end, "invalid transaction window");
     if (!matches(query))
         return;
@@ -1174,7 +1369,12 @@ void TransactionBlockView::transactions(
              (*query.embedded_id < page.min_embedded || *query.embedded_id > page.max_embedded))) {
             continue;
         }
-        bool keep_going = decode_page(page, visit, [](const auto&) { return true; }, query);
+        auto raw = load_page ? load_page(static_cast<std::uint32_t>(&page - pages_.data()), page)
+                             : std::optional(read_page(page));
+        if (!raw)
+            continue;
+        bool keep_going =
+            decode_raw_page(*raw, page, visit, [](const auto&) { return true; }, query);
         if (!keep_going) {
             return;
         }

@@ -494,6 +494,17 @@ void skip_column_attrs(std::array<Cursor, 7>& c, std::uint64_t strings, std::siz
     column_attrs<false>(c, strings, values);
 }
 
+void skip_attribute_rows(std::array<Cursor, 7>& c, std::uint64_t count, std::uint64_t strings,
+                         std::size_t values) {
+    if (count <= c[0].data.size() && std::all_of(c[0].data.begin(), c[0].data.begin() + count,
+                                                 [](auto byte) { return byte == 0; })) {
+        c[0].take(count);
+        return;
+    }
+    for (std::uint64_t i = 0; i < count; ++i)
+        skip_column_attrs(c, strings, values);
+}
+
 Bytes transform(View data, std::size_t width, unsigned x, bool inverse) {
     require(width && data.size() % width == 0 && x <= 3, "invalid value transform");
     Bytes out(data.begin(), data.end());

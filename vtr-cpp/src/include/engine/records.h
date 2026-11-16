@@ -140,8 +140,11 @@ class RecordBlockView {
 
     using PageLoader = std::function<std::shared_ptr<const Bytes>(std::uint32_t)>;
     Bytes read_page(std::uint32_t page) const;
+    // Parent and ID batches are sorted so their ranges exclude segments before decompression.
     void query(RecordQuery query, const std::function<bool(const LocatedRecord&)>& visit,
-               const PageLoader& load_page = {}) const;
+               const PageLoader& load_page = {},
+               std::optional<std::span<const RecordId>> parents = {},
+               std::optional<std::span<const RecordId>> ids = {}) const;
     void activity(const std::function<void(std::size_t)>& admit,
                   const std::function<void(GeneratorId, Timestamp, Timestamp)>& visit) const;
     void validate() const;

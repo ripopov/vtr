@@ -419,7 +419,9 @@ Bytes RecordBlockView::read_page(std::uint32_t index) const {
 
 void RecordBlockView::query(RecordQuery query,
                             const std::function<bool(const LocatedRecord&)>& visit,
-                            const PageLoader& load_page) const {
+                            const PageLoader& load_page,
+                            std::optional<std::span<const RecordId>> parents,
+                            std::optional<std::span<const RecordId>> ids) const {
     require(query.begin <= query.end, "invalid record query window");
     std::size_t segment_index = 0;
     for (std::size_t page_index = 0; page_index < pages_.size(); ++page_index) {
@@ -437,6 +439,16 @@ void RecordBlockView::query(RecordQuery query,
                  (*query.parent < segment.min_parent || *query.parent > segment.max_parent)) ||
                 query.end < segment.begin || query.begin > segment.end) {
                 continue;
+            }
+            if (parents) {
+                auto first = std::lower_bound(parents->begin(), parents->end(), segment.min_parent);
+                if (first == parents->end() || *first > segment.max_parent)
+                    continue;
+            }
+            if (ids) {
+                auto first = std::lower_bound(ids->begin(), ids->end(), segment.min_id);
+                if (first == ids->end() || *first > segment.max_id)
+                    continue;
             }
             if (!raw) {
                 raw = load_page ? load_page(static_cast<std::uint32_t>(page_index))
@@ -476,7 +488,10 @@ void RecordBlockView::query(RecordQuery query,
                     record.begin <= query.end &&
                     (point ? record.begin >= query.begin : record.end > query.begin) &&
                     (!query.parent || *query.parent == record.parent) &&
-                    (!query.id || *query.id == record.id);
+                    (!parents ||
+                     std::binary_search(parents->begin(), parents->end(), record.parent)) &&
+                    (!query.id || *query.id == record.id) &&
+                    (!ids || std::binary_search(ids->begin(), ids->end(), record.id));
                 if (match)
                     record.payload = args.read(types_, datatype);
                 else

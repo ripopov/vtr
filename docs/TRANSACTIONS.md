@@ -518,8 +518,14 @@ not all checksum I/O.
 Readers retain validated block directories and reject unrelated transaction
 generators and ID ranges before reading page data. Directory metadata and its
 declaration bounds are immutable; views expose them through read-only accessors.
+For blocks containing multiple generators, readers derive page membership from
+the generator column before decoding payloads. A bounded FIFO index retains
+these memberships so subsequent queries can skip unrelated pages before
+decompression. This index is derived data and adds no fields to the recording.
 Within general transaction pages, nonmatching owners consume and validate
 argument and attribute columns without retaining payloads or embedded detail.
+Scalar pages validate their numeric planes and owner metadata while reconstructing
+payload words only for matching owners.
 Only complete selected owners reach transaction visitors. Relation queries read
 endpoint and attribute columns without decoding owner payloads. Full validation
 still checks all columns, including data outside a selective query.
@@ -532,6 +538,13 @@ ranges across blocks can overlap. TX pages within a block have disjoint sorted
 ID ranges, but broad ranges may still select unrelated rows. Retained payloads
 own their schema and storage independently of reader caches and reader lifetime.
 
+`expand_many` accepts retained ordinary owners from the same recording and returns
+expansions in input order, including repeated owners. It groups locators by block
+and selects all requested parents in one segment pass. Each expansion sorts its
+located children by global record ID. Workspace and returned storage scale with
+the caller's batch; decoded batches are not retained in the reader. Missing blocks
+remain explicit, and logs and ordinary child transactions remain excluded.
+
 Transaction visitors make owners with child locators available to nested
 expansion through the bounded owner cache before invoking the callback.
 Expansion also reuses decompressed located-record pages through a separate FIFO
@@ -542,8 +555,39 @@ vector capacity and recursively owned attribute storage. C++ cache index
 insertion rolls back on allocation failure, preserving usable cache state for
 later queries. Cache statistics expose retained located-page counts and bytes,
 and `clear_cache()` clears both caches without discarding block directories.
+`selection_index_bytes` independently bounds page-membership storage, including
+an allowance for index bookkeeping, and defaults to 8 MiB. Zero disables retention;
+membership filtering still applies to each query. `selection_entries` and
+`selection_bytes` expose its retained size. `clear_cache()` also clears this index.
 Callbacks do not hold cache locks; retained records remain valid after eviction
-or cache clearing.
+or cache clearing. Full validation bypasses selective page membership and checks
+every page even after selective queries have populated the index.
+
+Bulk ID navigation uses `lookup_many(ids, visitor)`. Each found input occurrence
+is visited with its input index; repeated requests remain distinguishable.
+Passes visit owners, located records, then embedded records, each in block/page
+order. Zero and missing IDs are omitted, and cancellation stops the entire batch. Owner, located-record, and embedded-ID ranges select
+candidate blocks, pages, and segments. In general transaction pages, an ID-column
+pass excludes pages without a requested owner before argument decoding. Embedded requests first map
+their IDs to owners, then decode those owners together. There is no fallback
+that materializes every transaction in the recording. Workspace scales with the
+caller's request list and one decoded page; results are streamed and are not
+added to an unbounded reader index.
+
+`summaries` uses the same selection and occurrence rules but returns
+`RecordSummary`: identity, kind, parent, generator, attributes, and retained typed
+payload. It excludes embedded activity and child locators from the interface.
+For ordinary owners it reads owner, argument, and attribute columns; it consumes
+embedded attribute rows without decoding activity timestamps, names, or IDs.
+Located and embedded summaries retain their own metadata and payload semantics.
+Use this projection for parent labels and relation endpoint locations. Use
+`lookup_many` for complete records and `validate` to check every column and
+cross-record invariant, including activity omitted by a projection.
+
+Readers remember successful section checksum verification with one flag per
+immutable section. Explicit full validation still recomputes checksums, including
+when ordinary reads have checksum verification disabled. Recording bytes must
+remain immutable while a reader is open.
 
 Creation IDs, timestamps, completion order, and physical storage order are
 separate. Stable grouping preserves each located generator/datatype group's sequence

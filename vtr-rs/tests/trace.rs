@@ -7,6 +7,287 @@ use vtr::{
 };
 
 #[test]
+fn interleaved_tracks_and_batched_children_survive_repeated_queries_and_reader_close() {
+    use vtr::{ExecutionMode, Recorder, SourceOptions, Status, Writer, WriterOptions};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("interleaved.vtr");
+    let mut options = WriterOptions {
+        mode: ExecutionMode::Inline,
+        ..Default::default()
+    };
+    options.encoding.page_bytes = 256;
+    let mut writer = Writer::create_with(&path, options).unwrap();
+    let sources = ["left", "right"].map(|name| {
+        writer
+            .transactions::<String>(SourceOptions::new(name, None), "OWNER")
+            .unwrap()
+    });
+    let stages = writer
+        .stages::<String>(SourceOptions::new("execute", None))
+        .unwrap();
+    let events = writer
+        .events::<String>(SourceOptions::new("retired", None))
+        .unwrap();
+    struct Expected {
+        owner: u64,
+        stage: u64,
+        first: u64,
+        repeated: u64,
+        source: u32,
+        payload: String,
+    }
+    let mut expected = Vec::new();
+    for index in 0..48u64 {
+        let payload = format!("instruction {index}");
+        let owner = writer
+            .begin_at(sources[index as usize / 8 % 2], index * 10, &payload, None)
+            .unwrap();
+        let stage = writer
+            .begin_stage_at(stages, owner.owner(), index * 10 + 1, &payload)
+            .unwrap();
+        writer.end_stage_at(stage, index * 10 + 4).unwrap();
+        let event = writer
+            .event_at(events, owner.owner(), index * 10 + 7, &payload)
+            .unwrap();
+        let repeated = writer
+            .event_at(events, owner.owner(), index * 10 + 7, &payload)
+            .unwrap();
+        writer.end_at(owner, index * 10 + 8, Status::Ok).unwrap();
+        expected.push(Expected {
+            owner: owner.id(),
+            stage: stage.id(),
+            first: event,
+            repeated,
+            source: sources[index as usize / 8 % 2].id(),
+            payload,
+        });
+        if index % 16 == 15 {
+            writer.flush().unwrap();
+        }
+    }
+    writer.close().unwrap();
+    for index_limit in [0, 512, 1 << 20] {
+        let reader = Reader::open_with(
+            &path,
+            ReadOptions {
+                owner_cache_entries: 0,
+                located_page_cache_bytes: 0,
+                selection_index_bytes: index_limit,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut retained = Vec::new();
+        for source in [sources[1], sources[0], sources[1]] {
+            let mut owners = Vec::new();
+            reader
+                .transactions(
+                    TransactionQuery {
+                        generator: Some(source.id()),
+                        ..Default::default()
+                    },
+                    |record| {
+                        owners.push(record);
+                        true
+                    },
+                )
+                .unwrap();
+            let selected: Vec<_> = expected
+                .iter()
+                .filter(|entry| entry.source == source.id())
+                .collect();
+            assert_eq!(
+                owners.iter().map(vtr::Record::id).collect::<Vec<_>>(),
+                selected.iter().map(|row| row.owner).collect::<Vec<_>>()
+            );
+            owners.reverse();
+            owners.push(owners[0].clone());
+            retained = reader.expand_many(&owners).unwrap();
+            for (owner, expansion) in owners.iter().zip(&retained) {
+                let row = expected.iter().find(|row| row.owner == owner.id()).unwrap();
+                assert!(expansion.complete);
+                assert!(expansion.missing_blocks.is_empty());
+                assert_eq!(expansion.owner.id(), row.owner);
+                assert_eq!(expansion.owner.decode::<String>().unwrap(), row.payload);
+                assert_eq!(
+                    expansion
+                        .located
+                        .iter()
+                        .map(vtr::Record::id)
+                        .collect::<Vec<_>>(),
+                    [row.stage, row.first, row.repeated]
+                );
+                for child in &expansion.located {
+                    assert_eq!(child.parent(), Some(row.owner));
+                    assert_eq!(child.decode::<String>().unwrap(), row.payload);
+                }
+            }
+            assert!(reader.cache_stats().selection_bytes <= index_limit);
+            let mut stopped = Vec::new();
+            reader
+                .transactions(
+                    TransactionQuery {
+                        generator: Some(source.id()),
+                        ..Default::default()
+                    },
+                    |record| {
+                        stopped.push(record.id());
+                        if stopped.len() == 1 {
+                            assert_eq!(
+                                reader.lookup(record.id()).unwrap().unwrap().id(),
+                                record.id()
+                            );
+                            reader.clear_cache();
+                        }
+                        stopped.len() < 3
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                stopped,
+                selected
+                    .iter()
+                    .take(3)
+                    .map(|row| row.owner)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(reader.expand_many(&[]).unwrap().is_empty());
+        reader.validate().unwrap();
+        reader.clear_cache();
+        assert_eq!(reader.cache_stats().selection_bytes, 0);
+        drop(reader);
+        assert_eq!(
+            retained[0].located[0].decode::<String>().unwrap(),
+            retained[0].owner.decode::<String>().unwrap()
+        );
+    }
+}
+
+#[test]
+fn batched_expansion_reports_missing_blocks_and_rejects_foreign_records() {
+    use vtr::framing::{Container, FramedWriter};
+    let bytes = include_bytes!("fixtures/typed.vtr");
+    let container = Container::from_bytes(bytes.to_vec(), true).unwrap();
+    let mut truncated = FramedWriter::with_identity(Vec::new(), container.identity).unwrap();
+    for section in container
+        .sections()
+        .iter()
+        .filter(|section| section.kind != 9)
+    {
+        truncated
+            .section(
+                section.kind,
+                section.flags,
+                container.payload(section, true).unwrap(),
+                section.aux0,
+                section.aux1,
+                section.block_number,
+            )
+            .unwrap();
+    }
+    truncated.finish(true, 0).unwrap();
+    let reader = Reader::from_bytes(truncated.into_inner()).unwrap();
+    let owner = reader.lookup(1).unwrap().unwrap();
+    assert!(!owner.child_blocks().is_empty());
+    let expansions = reader.expand_many(&[owner.clone(), owner.clone()]).unwrap();
+    assert_eq!(expansions.len(), 2);
+    for expansion in expansions {
+        assert_eq!(expansion.owner.id(), owner.id());
+        assert!(!expansion.complete);
+        assert!(expansion.located.is_empty());
+        assert_eq!(expansion.missing_blocks, owner.child_blocks());
+    }
+    assert!(!reader.validate().unwrap().missing.is_empty());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("other.vtr");
+    vtr::Writer::create(&path).unwrap().close().unwrap();
+    let foreign = Reader::open(path).unwrap();
+    assert!(foreign.expand_many(&[owner]).is_err());
+    let complete = Reader::from_bytes(bytes.to_vec()).unwrap();
+    let mut child = None;
+    complete
+        .records(RecordQuery::default(), |record| {
+            child = Some(record);
+            false
+        })
+        .unwrap();
+    assert!(complete.expand_many(&[child.unwrap()]).is_err());
+}
+
+#[test]
+fn numeric_track_selection_delivers_complete_payloads_after_skipping_other_tracks() {
+    use vtr::{ExecutionMode, Recorder, SourceOptions, Status, Writer, WriterOptions};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("numeric.vtr");
+    let mut options = WriterOptions {
+        mode: ExecutionMode::Inline,
+        ..Default::default()
+    };
+    options.encoding.page_bytes = 512;
+    let mut writer = Writer::create_with(&path, options).unwrap();
+    let sources = ["left", "right"].map(|name| {
+        writer
+            .transactions::<[u64; 3]>(SourceOptions::new(name, None), "OWNER")
+            .unwrap()
+    });
+    let mut ids = Vec::new();
+    for index in 0..16u64 {
+        let owner = writer
+            .begin_at(
+                sources[index as usize / 4 % 2],
+                index * 10,
+                &[u64::MAX - index, index, 1 << index],
+                None,
+            )
+            .unwrap();
+        writer.end_at(owner, index * 10 + 5, Status::Ok).unwrap();
+        ids.push(owner.id());
+    }
+    writer.close().unwrap();
+    let reader = Reader::open(path).unwrap();
+    for (source, expected) in [
+        (sources[0], vec![1, 2, 3, 8, 9]),
+        (sources[1], vec![4, 5, 6, 7]),
+        (sources[0], vec![1, 2, 3, 8, 9]),
+    ] {
+        let mut seen = Vec::new();
+        reader
+            .transactions(
+                TransactionQuery {
+                    generator: Some(source.id()),
+                    begin: 15,
+                    end: 95,
+                    ..Default::default()
+                },
+                |record| {
+                    seen.push((
+                        record.id(),
+                        record.begin(),
+                        record.end(),
+                        record.decode::<[u64; 3]>().unwrap(),
+                    ));
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            seen,
+            expected
+                .into_iter()
+                .map(|index| (
+                    ids[index],
+                    index as u64 * 10,
+                    index as u64 * 10 + 5,
+                    [u64::MAX - index as u64, index as u64, 1 << index]
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+    reader.validate().unwrap();
+}
+
+#[test]
 fn nested_expansion_survives_cache_eviction_clearing_and_disabled_caches() {
     use vtr::{ExecutionMode, Recorder, SourceOptions, Status, Writer, WriterOptions};
     let directory = tempfile::tempdir().unwrap();

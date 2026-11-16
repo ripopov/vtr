@@ -285,6 +285,20 @@ int main(int argc, char** argv) {
                 check(expansion.owner && !expansion.complete && expansion.located.empty() &&
                           expansion.missing_blocks == std::vector<std::uint64_t>{999},
                       "owner expansion invented missing child IDs/counts");
+                const std::array owners{OwnerLocator{1, expansion.owner->child_blocks},
+                                        OwnerLocator{1, expansion.owner->child_blocks}};
+                std::vector<std::pair<std::size_t, std::uint64_t>> missing;
+                reader.expand_locations(
+                    owners,
+                    [&](std::size_t, const LocatedRecord&) {
+                        check(false, "batch invented missing records");
+                    },
+                    [&](std::size_t index, std::uint64_t block) {
+                        missing.emplace_back(index, block);
+                    });
+                check(missing ==
+                          std::vector<std::pair<std::size_t, std::uint64_t>>{{0, 999}, {1, 999}},
+                      "batch expansion lost missing evidence or repeated owners");
             }
         }
         for (const std::string name :

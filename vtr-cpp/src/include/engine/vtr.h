@@ -214,12 +214,19 @@ struct Expansion {
 struct CacheStats {
     std::size_t owner_entries = 0, accounted_bytes = 0;
     std::size_t located_pages = 0, located_page_bytes = 0;
+    std::size_t selection_entries = 0, selection_bytes = 0;
 };
 
 struct ReaderOptions {
     bool verify_checksums = false;
     std::size_t owner_cache_entries = 4096, owner_cache_bytes = 32 << 20,
-                max_payload_bytes = default_payload_limit, located_page_cache_bytes = 8 << 20;
+                max_payload_bytes = default_payload_limit, located_page_cache_bytes = 8 << 20,
+                selection_index_bytes = 8 << 20;
+};
+
+struct OwnerLocator {
+    RecordId id;
+    std::span<const std::uint64_t> blocks;
 };
 
 class Reader {
@@ -254,7 +261,13 @@ class Reader {
                    const std::function<bool(const Relation&)>& visit) const;
     TransactionRef transaction(RecordId id) const;
     std::optional<RecordRef> lookup(RecordId id) const;
+    void lookup_many(std::span<const RecordId> ids,
+                     const std::function<bool(std::size_t, const RecordRef&)>& visit,
+                     bool detail = true) const;
     Expansion expand(RecordId owner) const;
+    void expand_locations(std::span<const OwnerLocator> owners,
+                          const std::function<void(std::size_t, const LocatedRecord&)>& visit,
+                          const std::function<void(std::size_t, std::uint64_t)>& missing) const;
     std::vector<Transaction> children(RecordId parent) const;
     std::vector<LocatedRecord> logs(RecordId parent, Timestamp begin = 0,
                                     Timestamp end = UINT64_MAX) const;

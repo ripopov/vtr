@@ -148,6 +148,41 @@ class Record {
     std::shared_ptr<const detail::RecordStorage> storage_;
 };
 
+// Retained payload and metadata without materialized activity or child locators.
+class RecordSummary {
+  public:
+    [[nodiscard]] RecordId id() const noexcept {
+        return record_.id();
+    }
+
+    [[nodiscard]] RecordKind kind() const noexcept {
+        return record_.kind();
+    }
+
+    [[nodiscard]] std::optional<RecordId> parent() const noexcept {
+        return record_.parent();
+    }
+
+    [[nodiscard]] std::optional<GeneratorId> generator() const noexcept {
+        return record_.generator();
+    }
+
+    [[nodiscard]] AttributeView attributes() const noexcept {
+        return record_.attributes();
+    }
+
+    [[nodiscard]] PayloadView payload() const {
+        return record_.payload();
+    }
+
+  private:
+    friend class Reader;
+
+    explicit RecordSummary(Record record) : record_(std::move(record)) {}
+
+    Record record_;
+};
+
 // Closed query windows include points at either endpoint. Positive-duration
 // stages match begin<=last && end>first; other intervals match inclusively.
 // Embedded timestamps do not cause an owner to match an owner-interval query.
@@ -275,6 +310,7 @@ struct ReaderOptions {
     std::size_t owner_cache_entries = 4'096;
     std::size_t owner_cache_bytes = 32 << 20;
     std::size_t located_page_cache_bytes = 8 << 20;
+    std::size_t selection_index_bytes = 8 << 20;
 };
 
 struct CacheStats {
@@ -282,6 +318,8 @@ struct CacheStats {
     std::size_t accounted_bytes = 0;
     std::size_t located_pages = 0;
     std::size_t located_page_bytes = 0;
+    std::size_t selection_entries = 0;
+    std::size_t selection_bytes = 0;
 };
 
 enum class Completion { complete, incomplete, unfinished };
@@ -335,6 +373,14 @@ class Reader {
     [[nodiscard]] std::optional<GeneratorId> find_generator(std::string_view path) const;
 
     [[nodiscard]] std::optional<Record> lookup(RecordId id) const;
+    // Found occurrences carry their input index. Passes visit owners, located records,
+    // then embedded records, each in block/page order. Missing/zero IDs are omitted;
+    // stop cancels the entire batch.
+    void lookup_many(std::span<const RecordId> ids,
+                     const std::function<Flow(std::size_t, const Record&)>& visit) const;
+    // Reads owner, attribute and argument columns; validate() checks omitted activity.
+    void summaries(std::span<const RecordId> ids,
+                   const std::function<Flow(std::size_t, const RecordSummary&)>& visit) const;
     // transactions visits ordinary owners and clock stretches; records visits
     // located stages, events and logs. Embedded detail is reached through owners
     // or global lookup, never by a location query.
@@ -347,6 +393,9 @@ class Reader {
     // Expansion finds located EVENT/STAGE children via the owner's block list.
     // Ordinary children and logs use separate searches; they are not in that list.
     [[nodiscard]] Expansion expand(RecordId owner) const;
+    // Results follow input order, including repeated owners. Shared blocks are
+    // scanned once; workspace and returned storage scale with the caller's batch.
+    [[nodiscard]] std::vector<Expansion> expand_many(std::span<const Record> owners) const;
     void children(RecordId parent, const std::function<Flow(const Record&)>& visit) const;
     void logs(RecordId parent, TimeWindow time,
               const std::function<Flow(const Record&)>& visit) const;

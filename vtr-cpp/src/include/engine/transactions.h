@@ -55,6 +55,15 @@ struct TransactionQuery {
     std::optional<GeneratorId> generator = {};
     std::optional<RecordId> parent = {}, id = {}, embedded_id = {};
     Timestamp begin = 0, end = UINT64_MAX;
+
+    bool filters_owners() const noexcept {
+        return generator || parent || id || begin != 0 || end != UINT64_MAX;
+    }
+
+    bool matches_owner(const Transaction& tx) const noexcept {
+        return tx.begin <= end && tx.end >= begin && (!generator || *generator == tx.generator) &&
+               (!parent || *parent == tx.parent) && (!id || *id == tx.id);
+    }
 };
 
 // A workspace belongs to one assembly thread and retains no borrowed rows between blocks.
@@ -96,8 +105,19 @@ class TransactionBlockView {
     }
 
     bool matches(TransactionQuery query) const;
-    void transactions(TransactionQuery query,
-                      const std::function<bool(const Transaction&)>& visit) const;
+
+    std::span<const GeneratorId> generators() const noexcept {
+        return generator_ids_;
+    }
+
+    using PageLoader = std::function<std::optional<Bytes>(std::uint32_t, const TransactionPage&)>;
+    Bytes read_page(const TransactionPage& page) const;
+    std::vector<GeneratorId> page_generators(View raw, const TransactionPage& page) const;
+    void transactions(TransactionQuery query, const std::function<bool(const Transaction&)>& visit,
+                      const PageLoader& load_page = {}) const;
+    // Sorted IDs exclude unrelated pages before decompression and payload decoding.
+    void lookup_ids(std::span<const RecordId> ids, bool embedded, bool detail,
+                    const std::function<bool(const Transaction&)>& visit) const;
     void relations(RecordId endpoint, bool incoming,
                    const std::function<bool(const Relation&)>& visit) const;
     void scan_relations(const std::function<bool(const Relation&)>& visit) const;
@@ -114,6 +134,16 @@ class TransactionBlockView {
     bool decode_page(const TransactionPage& page, const std::function<bool(const Transaction&)>& tx,
                      const std::function<bool(const Relation&)>& relation,
                      std::optional<TransactionQuery> query = {}) const;
+    bool decode_raw_page(View raw, const TransactionPage& page,
+                         const std::function<bool(const Transaction&)>& tx,
+                         const std::function<bool(const Relation&)>& relation,
+                         std::optional<TransactionQuery> query) const;
+    template <bool Selected, bool Detail>
+    bool decode_general_page(View raw, const TransactionPage& page,
+                             const std::function<bool(const Transaction&)>& tx,
+                             const std::function<bool(const Relation&)>& relation,
+                             std::optional<TransactionQuery> query,
+                             std::span<const RecordId> ids) const;
     View blobs_;
     std::span<const std::string> shared_text_;
     const Types& types_;

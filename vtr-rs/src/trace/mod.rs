@@ -1,8 +1,11 @@
 //! Retained trace records, selective navigation, and independent full-file validation.
 
 mod cache;
+mod expansion;
 mod format;
 mod hierarchy;
+mod lookup;
+pub use lookup::RecordSummary;
 mod payload;
 mod printf;
 pub use format::FormatLocale;
@@ -43,6 +46,7 @@ pub struct ReadOptions {
     pub owner_cache_entries: usize,
     pub owner_cache_bytes: usize,
     pub located_page_cache_bytes: usize,
+    pub selection_index_bytes: usize,
 }
 
 impl Default for ReadOptions {
@@ -53,6 +57,7 @@ impl Default for ReadOptions {
             owner_cache_entries: 4096,
             owner_cache_bytes: 32 << 20,
             located_page_cache_bytes: 8 << 20,
+            selection_index_bytes: 8 << 20,
         }
     }
 }
@@ -302,6 +307,8 @@ pub struct CacheStats {
     pub owner_bytes: usize,
     pub located_pages: usize,
     pub located_page_bytes: usize,
+    pub selection_entries: usize,
+    pub selection_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +331,7 @@ pub struct Reader {
     options: ReadOptions,
     cache: Mutex<cache::Cache<RecordId, Record>>,
     located_pages: Mutex<cache::PageCache>,
+    selection: Mutex<cache::SelectionCache>,
 }
 
 impl Reader {
@@ -438,6 +446,7 @@ impl Reader {
             record_directories: HashMap::new(),
             waves,
             blackouts,
+            selection: Mutex::new(cache::Cache::new(usize::MAX, options.selection_index_bytes)),
             options,
             cache,
             located_pages,
@@ -793,8 +802,38 @@ impl Reader {
             if !self.transaction_directories[&section.block_number].matches(query) {
                 continue;
             }
-            self.transaction_block(section)?
-                .transactions(query, |raw| {
+            let view = self.transaction_block(section)?;
+            view.transactions_with_pages(
+                query,
+                |page_index, page| {
+                    let Some(generator) = query.generator.filter(|_| view.generators().len() > 1)
+                    else {
+                        return view.read_page(page).map(Some);
+                    };
+                    let key = (section.block_number, page_index);
+                    let cached = self.selection.lock().unwrap().get(key);
+                    if let Some(ids) = &cached
+                        && ids.binary_search(&generator).is_err()
+                    {
+                        return Ok(None);
+                    }
+                    let raw = view.read_page(page)?;
+                    if cached.is_none() {
+                        let ids = view.page_generators(&raw, page)?;
+                        let selected = ids.binary_search(&generator).is_ok();
+                        // Reserve room for cache nodes and shared-vector bookkeeping.
+                        let bytes = ids.capacity() * std::mem::size_of::<GeneratorId>() + 256;
+                        self.selection
+                            .lock()
+                            .unwrap()
+                            .insert(key, Arc::new(ids), bytes);
+                        if !selected {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(Some(raw))
+                },
+                |raw| {
                     let NodeData::Generator { kind, .. } =
                         self.declarations.nodes[raw.generator as usize].data
                     else {
@@ -811,7 +850,8 @@ impl Reader {
                     }
                     running = visit(record);
                     running
-                })?;
+                },
+            )?;
             if !running {
                 break;
             }
@@ -1036,16 +1076,20 @@ impl Reader {
     pub fn cache_stats(&self) -> CacheStats {
         let cache = self.cache.lock().unwrap();
         let pages = self.located_pages.lock().unwrap();
+        let selection = self.selection.lock().unwrap();
         CacheStats {
             owner_entries: cache.len(),
             owner_bytes: cache.bytes(),
             located_pages: pages.len(),
             located_page_bytes: pages.bytes(),
+            selection_entries: selection.len(),
+            selection_bytes: selection.bytes(),
         }
     }
     pub fn clear_cache(&self) {
         self.cache.lock().unwrap().clear();
         self.located_pages.lock().unwrap().clear();
+        self.selection.lock().unwrap().clear();
     }
     pub fn clock_for(&self, generator: GeneratorId) -> Result<Option<GeneratorId>> {
         self.declarations.generators.get(generator)?;

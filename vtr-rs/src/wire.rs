@@ -52,6 +52,14 @@ pub(crate) fn compress(data: &[u8], compression: crate::Compression) -> Result<V
 }
 
 pub(crate) fn decompress(data: &[u8], expected: usize) -> Result<Vec<u8>> {
+    decompress_with(data, expected, &mut crate::codec::Decompressor::new())
+}
+
+pub(crate) fn decompress_with(
+    data: &[u8],
+    expected: usize,
+    decoder: &mut crate::codec::Decompressor,
+) -> Result<Vec<u8>> {
     let mut cursor = Cursor::new(data);
     let codec = crate::Codec::from_u8(cursor.byte()?)?;
     let size = cursor.var()?;
@@ -62,7 +70,7 @@ pub(crate) fn decompress(data: &[u8], expected: usize) -> Result<Vec<u8>> {
         return Err(Error::Corrupt("stored blob size mismatch"));
     }
     let mut out = Vec::new();
-    let consumed = crate::codec::Decompressor::new().decompress_into(data, &mut out)?;
+    let consumed = decoder.decompress_into(data, &mut out)?;
     if consumed != data.len() || out.len() != expected {
         return Err(Error::Corrupt("compressed blob size mismatch"));
     }
