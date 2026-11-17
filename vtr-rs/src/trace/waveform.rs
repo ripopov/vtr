@@ -791,6 +791,9 @@ impl Reader {
                 return Ok(default_value(kind));
             }
             index = previous as usize;
+            if signal.0 >= self.waves[index].header.n_signals {
+                return Ok(default_value(kind));
+            }
         }
         let wave = &self.waves[index];
         let payload = self.container.payload(&wave.section, false)?;

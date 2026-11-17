@@ -2,6 +2,116 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use vtr::*;
 
 #[test]
+fn late_signals_in_a_clean_group_keep_defaults_until_their_first_change() {
+    let cases = [
+        (
+            SignalKind::Bits {
+                width: 4,
+                states: 2,
+            },
+            VarType::Wire,
+            "0000",
+            "0001",
+        ),
+        (
+            SignalKind::Bits {
+                width: 4,
+                states: 4,
+            },
+            VarType::Wire,
+            "xxxx",
+            "0001",
+        ),
+        (
+            SignalKind::Bits {
+                width: 4,
+                states: 9,
+            },
+            VarType::Wire,
+            "xxxx",
+            "0001",
+        ),
+        (SignalKind::Real, VarType::Real, "0", "1"),
+        (SignalKind::VarLen, VarType::String, "", "ready"),
+    ];
+    for mode in [ExecutionMode::Inline, ExecutionMode::Threaded] {
+        for compression in [Compression::NONE, Compression::LZ4, Compression::ZSTD_FAST] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("late-signals.vtr");
+            let mut options = WriterOptions {
+                mode,
+                ..WriterOptions::default()
+            };
+            options.metadata.group_size = 8;
+            options.encoding.compression = compression;
+            let mut writer = Writer::create_with(&path, options).unwrap();
+            let old = writer
+                .signal(
+                    SourceOptions::new("old", None),
+                    SignalKind::Bits {
+                        width: 1,
+                        states: 2,
+                    },
+                    VarType::Wire,
+                    Direction::Implicit,
+                )
+                .unwrap();
+            writer.emit_u64(old, 1).unwrap();
+            writer.advance_time(5).unwrap();
+            writer.flush().unwrap();
+
+            let signals: Vec<_> = cases
+                .iter()
+                .enumerate()
+                .map(|(index, &(kind, var_type, _, _))| {
+                    writer
+                        .signal(
+                            SourceOptions::new(format!("late{index}"), None),
+                            kind,
+                            var_type,
+                            Direction::Implicit,
+                        )
+                        .unwrap()
+                })
+                .collect();
+            for time in [10, 15] {
+                writer.advance_time(time).unwrap();
+                writer.flush().unwrap();
+            }
+            writer.advance_time(20).unwrap();
+            for (&signal, &(kind, _, _, _)) in signals.iter().zip(&cases) {
+                match kind {
+                    SignalKind::Bits { .. } => writer.emit_u64(signal, 1),
+                    SignalKind::Real => writer.emit_real(signal, 1.0),
+                    SignalKind::VarLen => writer.emit_bytes(signal, b"ready"),
+                }
+                .unwrap();
+            }
+            writer.advance_time(25).unwrap();
+            writer.flush().unwrap();
+            writer.advance_time(30).unwrap();
+            writer.close().unwrap();
+
+            let reader = Reader::open(path).unwrap();
+            reader.validate().unwrap();
+            for time in 0..=35 {
+                assert_eq!(
+                    reader.value_at(old, time).unwrap().borrow().as_u64(),
+                    Some(1)
+                );
+                for (&signal, &(_, _, initial, changed)) in signals.iter().zip(&cases) {
+                    assert_eq!(
+                        reader.value_at(signal, time).unwrap().to_ascii(),
+                        if time < 20 { initial } else { changed },
+                        "{mode:?}, {compression:?}, {signal:?}, time {time}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn random_waveforms_preserve_every_sample_and_window_across_blocks() {
     for mode in [ExecutionMode::Inline, ExecutionMode::Threaded] {
         for codec in [Compression::NONE, Compression::LZ4, Compression::ZSTD_FAST] {
