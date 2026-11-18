@@ -4,7 +4,7 @@
 #include <iostream>
 #include <sys/resource.h>
 
-int gpu_benchmark(int argc, char** argv);
+double gpu_trace(const std::string& operation, const std::string& path, unsigned scale);
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -27,10 +27,16 @@ void digest(const bench::Digest& d) {
 int main(int argc, char** argv) {
     try {
         if (argc != 6) throw std::runtime_error("usage: benchmark OP FORMAT PROFILE PATH SCALE_DIVISOR");
-        if (std::string_view(argv[3]).starts_with("gpu-instructions")) return gpu_benchmark(argc, argv);
         const std::string op = argv[1], format = argv[2], path = argv[4];
         const auto scale = std::stoul(argv[5]);
         if (scale == 0 || scale > 10000) throw std::runtime_error("scale divisor must be 1..10000");
+        if (std::string_view(argv[3]) == "gpu-trace") {
+            if (format != "vtr") throw std::runtime_error("gpu-trace requires VTR");
+            auto elapsed = gpu_trace(op, path, unsigned(scale));
+            std::cout << std::setprecision(12) << "{\"seconds\":" << elapsed
+                      << ",\"peak_rss_kib\":" << peak_rss_kib() << "}\n";
+            return 0;
+        }
         const auto p = bench::profile(argv[3], unsigned(scale));
         std::cout << std::setprecision(12);
         if (op == "oracle") {

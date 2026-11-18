@@ -24,9 +24,33 @@ COMMON_PROFILES = {
     "many-generators": ("vtr", "ftr"),
     "mixed": ("vtr", "fst+ftr", "vcd+ftr"),
 }
-GPU_FORMATS = ("vtr-payload", "vtr-interned", "vtr-payload-batched", "vtr-interned-batched",
-               "vtr-payload-fixed", "vtr-interned-fixed")
-PROFILES = {**COMMON_PROFILES, "gpu-instructions": GPU_FORMATS, "gpu-instructions-zstd": GPU_FORMATS}
+PROFILES = {**COMMON_PROFILES, "gpu-trace": ("vtr",)}
+GPU_OPERATIONS = ("write", "index", "read")
+
+
+def benchmark_command(binary, operation, fmt, profile, path, scale):
+    if operation == "index":
+        return [str(binary.with_name("gpu_activity_index")), str(path)]
+    return [str(binary), operation, fmt, profile, str(path), str(scale)]
+
+
+def gpu_metrics(rows):
+    metrics = {}
+    for operation, label in (("write", "Generator"), ("index", "Index build"), ("read", "Selected-track load")):
+        runs = [row for row in rows if row["operation"] == operation]
+        if runs:
+            metrics[f"{label} time (ms)"] = f"{statistics.median(r['seconds'] for r in runs) * 1000:.2f}"
+            metrics[f"{label} peak RSS (MiB)"] = f"{max(r['peak_rss_kib'] for r in runs) / 1024:.2f}"
+            if operation == "write":
+                metrics["Trace size (MiB)"] = f"{statistics.median(r['file_bytes'] for r in runs) / 2**20:.2f}"
+            if operation == "index":
+                for field, size_label in (
+                    ("index_disk_bytes", "Index size on disk"),
+                    ("index_memory_bytes", "Decoded index in memory"),
+                ):
+                    size = statistics.median(r[field] for r in runs)
+                    metrics[f"{size_label} (MiB)"] = f"{size / 2**20:.3f}"
+    return metrics
 
 
 def percentile(values, fraction):
@@ -91,10 +115,10 @@ def report(data):
              f"Host: {data['host']}. CPU affinity: {data['cpu']}. Repeats: {data['repeats']}. "
              f"Scale divisor: {data['scale_divisor']}. Format-order seed: {data['seed']}.", "",
              "All backends share one logical CPU and synchronous producers. Binary formats use LZ4, "
-             "except the gpu-instructions-zstd profile, which uses Zstandard level 1. "
+             "except the gpu-trace profile, which uses Zstandard level 1. "
              "Writes include generation, capture, encoding, compression, metadata/indexing, final drain, and close. "
              "Buffered I/O is used; fsync and storage durability are not measured. "
-             "Reads decode every observation and checksum all values/attributes. "
+             "Common-format reads decode every observation and checksum all values/attributes. "
              "Read/query results are checked against an independently replayed producer. "
              "Fresh processes isolate peak RSS; OS page cache is warm after writing. "
              "Every query opens a fresh reader, including metadata/index preparation and close in its latency.", "",
@@ -122,7 +146,6 @@ def report(data):
         ("Waveform results", ("core", "soc", "idle")),
         ("Transaction results", ("requests", "many-generators")),
         ("Mixed signal and transaction results", ("mixed",)),
-        ("GPU instruction descriptions", ("gpu-instructions", "gpu-instructions-zstd")),
     )
     primary_metrics = (
         "Write time (ms)", "Write throughput (Mobs/s)", "Read time (ms)", "Read throughput (Mobs/s)",
@@ -153,6 +176,17 @@ def report(data):
                     lines.append("| " + label + " | " + " | ".join(column.get(label, "—") for column in columns) + " |")
             lines.append("")
 
+    gpu = groups.get(("gpu-trace", "vtr"))
+    if gpu:
+        lines += ["## GPU trace", "",
+                  "Zstandard capture, Rust activity index build and selective track loading in separate processes. The reader retains "
+                  "eight wave slots, twelve located stage tracks and three of four statistics signals. "
+                  "The indexer runs with one worker and a 1 GiB budget. Build RSS is sampled before decoding. "
+                  "Decoded index size counts the retained table allocations.", "",
+                  "| Metric | VTR |", "|---|---:|"]
+        lines.extend(f"| {name} | {value} |" for name, value in gpu_metrics(gpu).items())
+        lines.append("")
+
     lines += ["## Interpretation", "",
               "VTR uses the native C++20 reader and writer in vtr-cpp. FST uses upstream libfst. FTR uses LWTR4SC's standalone upstream writer, bypassing SystemC. "
               "VCD uses the included buffered C++ writer and streaming subset reader. "
@@ -163,15 +197,7 @@ def report(data):
               "FTR and VTR filter attribute values after selecting candidate transactions; no secondary value index is built. "
               "The FTR header scan/index is charged on every open. "
               "No result asserts asynchronous scaling, four-state/wide-vector performance, recovery, "
-              "or rich owner/stage/relation navigation in the common-format workloads.", "",
-              "The VTR-only gpu-instructions profile compares identical typed instruction content in canonical payload fields "
-              "and in 50 shared descriptions referenced by an attribute. A short loop runs across 128 wave sources; each "
-              "instruction has five embedded phases, dynamic execution masks, memory-phase attributes and a wave ownership relation. "
-              "Both representations retain the viewer label. Default variants use the production buffer limits. Fixed variants "
-              "use a 2,048-item block limit and a nonbinding byte limit to isolate compression from memory-based batching. "
-              "Batched variants use a 2 MiB block limit; independently decoded pages remain bounded by the default 64 KiB target. "
-              "Reads check instruction content, IDs, ownership, times, phases and all 128 waves' relationships against the generated schedule. "
-              "Its null baseline measures schedule checksumming only and does not model phase capture costs.", ""]
+              "or rich owner/stage/relation navigation in the common-format workloads.", ""]
     if data.get("error"):
         lines += ["## Incomplete run", "", data["error"], ""]
     return "\n".join(lines)
@@ -195,6 +221,9 @@ def main():
     build_metadata = HERE / ".build" / "build.json"
     if not binary.exists() or not build_metadata.exists():
         parser.error("run python3 build.py first")
+    indexer = binary.with_name("gpu_activity_index")
+    if "gpu-trace" in args.profiles and not indexer.is_file():
+        parser.error("run python3 build.py to build the GPU activity index benchmark")
     if not hasattr(os, "sched_setaffinity"):
         parser.error("this suite requires Linux for CPU affinity and RSS units")
     allowed = os.sched_getaffinity(0)
@@ -217,11 +246,14 @@ def main():
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
             "oracles": {}, "measurements": [], "baselines": [], "elapsed_seconds": 0}
 
+    if "gpu-trace" in args.profiles:
+        data["indexer_sha256"] = hashlib.sha256(indexer.read_bytes()).hexdigest()
+
     def invoke(op, fmt, profile, path):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("suite deadline exceeded")
-        result = subprocess.run([str(binary), op, fmt, profile, str(path), str(args.scale_divisor)],
+        result = subprocess.run(benchmark_command(binary, op, fmt, profile, path, args.scale_divisor),
                                 capture_output=True, text=True, timeout=remaining)
         if result.returncode:
             raise RuntimeError(f"{profile}/{fmt}/{op}: {result.stderr.strip()}")
@@ -232,6 +264,18 @@ def main():
     try:
         for profile in args.profiles:
             path = trace_dir / profile
+            if profile == "gpu-trace":
+                for repeat in range(args.repeats):
+                    path = trace_dir / f"gpu-trace-{repeat}.vtr"
+                    for op in GPU_OPERATIONS:
+                        row = invoke(op, "vtr", profile, path)
+                        data["measurements"].append(dict(row, profile=profile, format="vtr",
+                            operation=op, repeat=repeat, file_bytes=path.stat().st_size))
+                    if not args.keep_traces:
+                        path.unlink()
+                        Path(f"{path}.index").unlink()
+                    print(f"verified {profile} repeat {repeat + 1}/{args.repeats}", flush=True)
+                continue
             oracle = invoke("oracle", "null", profile, path)
             data["oracles"][profile] = oracle
             operations = ["write", "read"]

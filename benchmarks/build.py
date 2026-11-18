@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Build the C++ benchmark with pinned upstream FST/FTR implementations."""
+"""Build the native benchmark suite and its Rust activity indexer."""
 
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +53,12 @@ def main():
             parser.error(f"dependency checkout has local changes: {dest}")
         run(["git", "-C", dest, "checkout", "--detach", revision])
 
+    indexer = "gpu_activity_index"
+    cargo_target = BUILD / "cargo"
+    run(["cargo", "build", "--release", "--locked", *(["--offline"] if args.offline else []),
+         "--target-dir", cargo_target, "-p", "vtr", "--example", indexer], cwd=ROOT)
+    shutil.copy2(cargo_target / "release" / "examples" / indexer, BUILD / indexer)
+
     cc, cxx = os.environ.get("CC", "cc"), os.environ.get("CXX", "c++")
     native = BUILD / "vtr-cpp"
     run(["cmake", "-S", ROOT / "vtr-cpp", "-B", native, "-DCMAKE_BUILD_TYPE=Release",
@@ -67,7 +74,7 @@ def main():
         objects.append(obj)
     run([cxx, "-std=c++20", "-O3", "-DNDEBUG", "-Wall", "-Wextra", "-Wpedantic",
          "-I", ROOT / "vtr-cpp", "-isystem", fst,
-         "-isystem", BUILD / "deps" / "lwtr" / "src", HERE / "benchmark.cpp", HERE / "gpu_instructions.cpp", *objects,
+         "-isystem", BUILD / "deps" / "lwtr" / "src", HERE / "benchmark.cpp", HERE / "gpu_trace.cpp", *objects,
          libvtr, "-llz4", "-lzstd", "-lz", "-lbz2", "-ldl", "-lpthread", "-lm", "-o", BUILD / "benchmark"])
     run([cxx, "-std=c++20", "-O3", "-DNDEBUG", "-Wall", "-Wextra", "-Wpedantic",
          "-I", ROOT / "vtr-cpp", HERE / "intern_values.cpp", libvtr,
@@ -77,7 +84,8 @@ def main():
         "vtr_revision": output(["git", "rev-parse", "HEAD"], cwd=ROOT),
         "vtr_dirty": bool(output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT)),
         "compiler": output([cxx, "--version"]).splitlines()[0],
-        "vtr_implementation": "native C++20",
+        "rust_compiler": output(["rustc", "--version"], cwd=ROOT),
+        "vtr_implementation": "native C++20 with Rust activity indexing",
         "vtr_containers": container_manifest,
         "flags": "C++20 -O3 -DNDEBUG; native VTR release; synchronous producers",
         "lz4": "FST and FTR: libfst bundled LZ4; VTR: system liblz4",

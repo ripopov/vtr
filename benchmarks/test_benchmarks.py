@@ -24,10 +24,48 @@ class BenchmarkTests(unittest.TestCase):
             data = json.loads((out / "raw.json").read_text())
             self.assertEqual(data["status"], "complete; all checks passed")
             self.assertEqual(report.read_text(), (out / "report.md").read_text())
+            self.assertEqual(list((out / "traces").iterdir()), [])
             for profile in ("requests", "many-generators", "mixed"):
                 matches = [d["count"] for d in data["oracles"][profile]["search-transaction"]]
                 self.assertTrue(any(matches), profile)
                 self.assertIn(0, matches, profile)
+
+    def test_gpu_report_measures_capture_and_selected_track_loading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "suite"
+            report = Path(directory) / "report.md"
+            subprocess.run([sys.executable, str(HERE / "run.py"), "--profiles", "gpu-trace",
+                            "--scale-divisor", "1000", "--repeats", "1", "--keep-traces",
+                            "--output", str(out), "--report", str(report)], check=True, timeout=30)
+            trace, = (out / "traces").glob("*.vtr")
+            write, index, read = json.loads((out / "raw.json").read_text())["measurements"]
+            self.assertEqual([row["operation"] for row in (write, index, read)], ["write", "index", "read"])
+            disk_size = Path(f"{trace}.index").stat().st_size
+            self.assertGreater(disk_size, 0)
+            self.assertEqual(index["index_disk_bytes"], disk_size)
+            self.assertGreater(index["index_memory_bytes"], 0)
+            size = trace.stat().st_size
+            self.assertEqual(write["file_bytes"], size)
+            rendered = report.read_text()
+            self.assertIn(f"| Trace size (MiB) | {size / 2**20:.2f} |", rendered)
+            self.assertIn(f"| Index size on disk (MiB) | {disk_size / 2**20:.3f} |", rendered)
+            self.assertIn(f"| Decoded index in memory (MiB) | {index['index_memory_bytes'] / 2**20:.3f} |", rendered)
+            for row, label in ((write, "Generator"), (index, "Index build"), (read, "Selected-track load")):
+                self.assertGreater(row["seconds"], 0)
+                self.assertGreater(row["peak_rss_kib"], 0)
+                self.assertIn(f"| {label} time (ms) | {row['seconds'] * 1000:.2f} |", rendered)
+                self.assertIn(f"| {label} peak RSS (MiB) | {row['peak_rss_kib'] / 1024:.2f} |", rendered)
+
+    def test_gpu_index_rejects_a_trace_missing_the_wave_track_before_publishing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "requests.vtr"
+            subprocess.run([BINARY, "write", "vtr", "requests", trace, "1000"], check=True,
+                           capture_output=True, timeout=10)
+            result = subprocess.run([BINARY.with_name("gpu_activity_index"), trace],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing GPU wave track", result.stderr)
+            self.assertFalse(Path(f"{trace}.index").exists())
 
     def test_deadline_preserves_an_incomplete_report(self):
         with tempfile.TemporaryDirectory() as directory:

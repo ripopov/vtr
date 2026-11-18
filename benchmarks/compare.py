@@ -12,7 +12,7 @@ import random
 import subprocess
 import time
 
-from run import HERE, PROFILES, metric_values
+from run import GPU_OPERATIONS, HERE, PROFILES, benchmark_command, gpu_metrics, metric_values
 
 
 def render(data):
@@ -22,20 +22,19 @@ def render(data):
              f"Host: {data['host']}. CPU affinity: {data['cpu']}. "
              f"Paired repetitions: {data['repeats']}. Full default workload sizes.", "",
              "Each pair runs both binaries in shuffled order on one CPU. Each binary writes its own trace, "
-             "then runs the full read and all twelve probes of every applicable query. Every result is "
+             "then builds the GPU activity index and loads selected tracks, or runs the common-format full read and query probes. Common-format results are "
              "validated against both binaries' independent producer replays. "
              "Timings include complete writes, full reads, and fresh-reader queries; lower time and RSS are better. "
              "Changes below are candidate / baseline − 1. Small differences and process RSS variation "
-             "are not evidence of a speedup or regression.", "",
-             "Both executables use their own source replay and files. Preserve build provenance and "
-             "compare every metric, including slower results. See the benchmark guide for "
-             "the shared workload and timing boundaries.", ""]
+             "are not evidence of a speedup or regression.", ""]
     for label, binary in data["binaries"].items():
         lines += [f"{label.title()}: {binary['label']}. Binary SHA-256: `{binary['sha256']}`.", ""]
-    for profile, oracle in data["oracles"].items():
-        columns = [metric_values([r for r in data["measurements"]
-                                  if r["profile"] == profile and r["variant"] == variant], oracle["all"])
-                   for variant in ("baseline", "candidate")]
+    for profile in dict.fromkeys(row["profile"] for row in data["measurements"]):
+        columns = []
+        for variant in ("baseline", "candidate"):
+            rows = [r for r in data["measurements"] if r["profile"] == profile and r["variant"] == variant]
+            columns.append(gpu_metrics(rows) if profile == "gpu-trace"
+                           else metric_values(rows, data["oracles"][profile]["all"]))
         lines += [f"## {profile}", "", "| Metric | Baseline | Candidate | Change |",
                   "|---|---:|---:|---:|"]
         for metric in dict.fromkeys(key for column in columns for key in column):
@@ -74,8 +73,12 @@ def main():
             "host": platform.platform(), "cpu": cpu, "repeats": args.repeats,
             "seed": 20261019, "binaries": {}, "oracles": {}, "measurements": []}
     for variant, path in paths.items():
+        indexer = path.with_name("gpu_activity_index")
+        if not indexer.is_file():
+            parser.error(f"missing companion GPU index benchmark: {indexer}")
         data["binaries"][variant] = {"path": str(path), "label": getattr(args, variant + "_label"),
-                                     "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                                     "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                                     "indexer_sha256": hashlib.sha256(indexer.read_bytes()).hexdigest()}
     start = time.monotonic()
     deadline = start + 280
 
@@ -83,7 +86,7 @@ def main():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("paired comparison exceeded 280 seconds")
-        result = subprocess.run([str(paths[variant]), operation, "vtr", profile, str(path), "1"],
+        result = subprocess.run(benchmark_command(paths[variant], operation, "vtr", profile, path, 1),
                                 capture_output=True, text=True, timeout=remaining, check=True)
         return json.loads(result.stdout)
 
@@ -92,11 +95,12 @@ def main():
     try:
         for profile in PROFILES:
             trace = out / "trace"
-            oracle = invoke("baseline", "oracle", profile, trace)
-            if oracle != invoke("candidate", "oracle", profile, trace):
-                raise RuntimeError(f"producer replays differ: {profile}")
-            data["oracles"][profile] = oracle
-            operations = ["write", "read"]
+            if profile != "gpu-trace":
+                oracle = invoke("baseline", "oracle", profile, trace)
+                if oracle != invoke("candidate", "oracle", profile, trace):
+                    raise RuntimeError(f"producer replays differ: {profile}")
+                data["oracles"][profile] = oracle
+            operations = list(GPU_OPERATIONS) if profile == "gpu-trace" else ["write", "read"]
             if profile in ("core", "soc", "idle", "mixed"):
                 operations += ["search-signal", "find-signal", "point"]
             if profile in ("requests", "many-generators", "mixed"):
@@ -107,7 +111,7 @@ def main():
                 for variant in variants:
                     for operation in operations:
                         row = invoke(variant, operation, profile, trace)
-                        if operation != "write":
+                        if operation != "write" and profile != "gpu-trace":
                             expected = [oracle["all"]] if operation == "read" else oracle[operation]
                             if row["digests"] != expected:
                                 raise RuntimeError(f"validation failed: {variant}/{profile}/{operation}")
@@ -115,6 +119,8 @@ def main():
                                    repeat=repeat, file_bytes=trace.stat().st_size)
                         data["measurements"].append(row)
                     trace.unlink()
+                    if profile == "gpu-trace":
+                        Path(f"{trace}.index").unlink()
             print(f"verified {profile}: {args.repeats} pairs", flush=True)
         data["status"] = "complete; all checks passed"
     except (RuntimeError, TimeoutError, subprocess.SubprocessError, OSError, ValueError, KeyboardInterrupt) as error:
