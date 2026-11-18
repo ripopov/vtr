@@ -4,7 +4,7 @@
 #include <iostream>
 #include <sys/resource.h>
 
-double gpu_trace(const std::string& operation, const std::string& path, unsigned scale);
+double gpu_trace(const std::string& operation, const std::string& path, unsigned scale, double& utilization);
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -32,9 +32,12 @@ int main(int argc, char** argv) {
         if (scale == 0 || scale > 10000) throw std::runtime_error("scale divisor must be 1..10000");
         if (std::string_view(argv[3]) == "gpu-trace") {
             if (format != "vtr") throw std::runtime_error("gpu-trace requires VTR");
-            auto elapsed = gpu_trace(op, path, unsigned(scale));
+            double utilization = 0;
+            auto elapsed = gpu_trace(op, path, unsigned(scale), utilization);
             std::cout << std::setprecision(12) << "{\"seconds\":" << elapsed
-                      << ",\"peak_rss_kib\":" << peak_rss_kib() << "}\n";
+                      << ",\"peak_rss_kib\":" << peak_rss_kib();
+            if (op == "write") std::cout << ",\"dispatch_utilization_pct\":" << utilization;
+            std::cout << "}\n";
             return 0;
         }
         const auto p = bench::profile(argv[3], unsigned(scale));

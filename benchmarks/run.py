@@ -43,6 +43,8 @@ def gpu_metrics(rows):
             metrics[f"{label} peak RSS (MiB)"] = f"{max(r['peak_rss_kib'] for r in runs) / 1024:.2f}"
             if operation == "write":
                 metrics["Trace size (MiB)"] = f"{statistics.median(r['file_bytes'] for r in runs) / 2**20:.2f}"
+                if "dispatch_utilization_pct" in runs[0]:
+                    metrics["Dispatch utilization (%)"] = f"{statistics.median(r['dispatch_utilization_pct'] for r in runs):.2f}"
             if operation == "index":
                 for field, size_label in (
                     ("index_disk_bytes", "Index size on disk"),
@@ -179,9 +181,14 @@ def report(data):
     gpu = groups.get(("gpu-trace", "vtr"))
     if gpu:
         lines += ["## GPU trace", "",
-                  "Zstandard capture, Rust activity index build and selective track loading in separate processes. The reader retains "
+                  "Each of the 8 compute units has 4 SIMDs with 8 resident wave slots per SIMD and 42,500 instructions per slot at full scale. "
+                  "Each SIMD dispatches its oldest ready wave each clock. Lower-numbered slots are older. "
+                  "Younger waves can issue while an older wave awaits a load result or a free load/store port. "
+                  "Dispatch utilization counts grants across all 32 arbiters from clock zero through the last grant. Arithmetic and branch instructions "
+                  "span five stages. Loads and stores span eight. "
+                  "Zstandard capture, Rust activity index build and selective track loading run in separate processes. The reader retains "
                   "eight wave slots, twelve located stage tracks and three of four statistics signals. "
-                  "The indexer runs with one worker and a 1 GiB budget. Build RSS is sampled before decoding. "
+                  "The indexer runs with one worker and a 4 GiB budget. Build RSS is sampled before decoding. "
                   "Decoded index size counts the retained table allocations.", "",
                   "| Metric | VTR |", "|---|---:|"]
         lines.extend(f"| {name} | {value} |" for name, value in gpu_metrics(gpu).items())

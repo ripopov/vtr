@@ -15,8 +15,8 @@ use vtr::{
     activity::{self, BuildOptions, Identity, Index},
 };
 
-// The full GPU workload exceeds the interactive builder's 512 MiB limit.
-const MEMORY: u64 = 1 << 30;
+// Use the same index budget for full captures and scaled runs.
+const MEMORY: u64 = 4 << 30;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = env::args_os().nth(1).ok_or("expected a trace path")?;
@@ -53,7 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &identity,
         |used| {
             if used > MEMORY {
-                return Err(vtr::Error::Invalid("GPU index decode exceeds 1 GiB".into()));
+                return Err(vtr::Error::Invalid(
+                    "GPU index decode exceeds the memory budget".into(),
+                ));
             }
             Ok(())
         },
@@ -68,10 +70,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let index = index?;
     index.verify_source(&reader)?;
     let wave = reader
-        .find_generator("gpu.cu0.wave0")
+        .find_generator("gpu.cu0.simd0.wave0")
+        .ok_or("missing GPU wave track")?;
+    let younger = reader
+        .find_generator("gpu.cu0.simd0.wave1")
         .ok_or("missing GPU wave track")?;
     if !index.classify_generators(0, 0).contains(&wave)
-        || index.classify_generators(4, 4).contains(&wave)
+        || index.classify_generators(0, 0).contains(&younger)
+        || !index.classify_generators(1, 1).contains(&younger)
     {
         return Err("incorrect GPU wave activity".into());
     }

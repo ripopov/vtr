@@ -56,6 +56,19 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertIn(f"| {label} time (ms) | {row['seconds'] * 1000:.2f} |", rendered)
                 self.assertIn(f"| {label} peak RSS (MiB) | {row['peak_rss_kib'] / 1024:.2f} |", rendered)
 
+    def test_resident_gpu_waves_keep_dispatch_slots_busy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "suite"
+            report = Path(directory) / "report.md"
+            subprocess.run([sys.executable, str(HERE / "run.py"), "--profiles", "gpu-trace",
+                            "--scale-divisor", "42", "--repeats", "1", "--output", str(out),
+                            "--report", str(report)], check=True, capture_output=True, timeout=30)
+            capture = json.loads((out / "raw.json").read_text())["measurements"][0]
+            utilization = capture["dispatch_utilization_pct"]
+            self.assertGreaterEqual(utilization, 98)
+            self.assertLessEqual(utilization, 100)
+            self.assertIn(f"| Dispatch utilization (%) | {utilization:.2f} |", report.read_text())
+
     def test_gpu_index_rejects_a_trace_missing_the_wave_track_before_publishing(self):
         with tempfile.TemporaryDirectory() as directory:
             trace = Path(directory) / "requests.vtr"
