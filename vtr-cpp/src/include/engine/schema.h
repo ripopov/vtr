@@ -50,6 +50,7 @@ struct Type {
     bool flat_scalars = false, validates_by_size = false, unsigned_words = false;
     bool contains_text = false;
     std::vector<Primitive> scalar_program;
+    std::vector<std::pair<std::uint32_t, Primitive>> checked_fields;
 };
 
 class Types {

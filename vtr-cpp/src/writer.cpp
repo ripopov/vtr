@@ -122,7 +122,6 @@ struct Writer::Impl {
             if (encoding.workers)
                 throw Error(ErrorCode::invalid_argument,
                             "Inline mode requires zero encoding workers");
-            encoding.payload_pool_bytes = 0;
             context.direct = std::make_unique<detail::engine::Writer>(path.string(), encoding);
         } else if (options.mode == ExecutionMode::threaded) {
             context.stream = std::make_unique<detail::engine::Stream>(

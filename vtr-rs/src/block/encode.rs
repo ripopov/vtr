@@ -18,6 +18,79 @@ pub(crate) struct EncodedColumn {
     pub values: Vec<u8>,
 }
 
+impl EncodedColumn {
+    pub(crate) fn pack_regular(&mut self, kind: SignalKind) {
+        let SignalKind::Bits { width, states } = kind else {
+            return;
+        };
+        if !(16..=super::IMPLICIT_TICK_LIMIT).contains(&self.count)
+            || width > 64
+            || (width != 1 && states != 2)
+        {
+            return;
+        }
+        let mut r = Reader::new(&self.headers);
+        let Ok(first) = r.u64() else { return };
+        let rest = &self.headers[r.pos..];
+        if rest.len() != self.count as usize - 1 {
+            return;
+        }
+        let step = rest[0];
+        if !(2..128).contains(&step) || !rest.iter().all(|&value| value == step) {
+            return;
+        }
+        if width == 1 {
+            if !matches!(first & 31, 1 | 3) || step & 1 != 0 {
+                return;
+            }
+        } else {
+            if first & 1 == 0 || step & 1 == 0 {
+                return;
+            }
+            let bytes = width.div_ceil(8) as usize;
+            let mut words = self.values.chunks_exact(bytes).map(xform::load_le);
+            let initial = words.next().unwrap();
+            let mut previous = words.next().unwrap();
+            let mask = u64::MAX >> (64 - width);
+            let increment = previous.wrapping_sub(initial) & mask;
+            if !words.all(|word| {
+                let delta = word.wrapping_sub(previous) & mask;
+                previous = word;
+                delta == increment
+            }) {
+                // Ordinary columns can still use delta or dictionary transforms.
+                return;
+            }
+            self.values.clear();
+            varint::put_u64(&mut self.values, self.count.into());
+            varint::put_u64(&mut self.values, initial);
+            varint::put_u64(&mut self.values, increment);
+        }
+
+        self.headers.clear();
+        self.headers.push(0);
+        varint::put_u64(&mut self.headers, self.count.into());
+        varint::put_u64(
+            &mut self.headers,
+            if width == 1 { first } else { first >> 1 },
+        );
+        varint::put_u64(&mut self.headers, (step >> 1).into());
+        if width != 1 {
+            self.headers.push(1);
+        }
+    }
+
+    fn regular_words(&self, kind: SignalKind) -> bool {
+        matches!(
+            kind,
+            SignalKind::Bits {
+                width: 2..=64,
+                states: 2
+            }
+        ) && self.headers.first() == Some(&0)
+    }
+}
+
 pub(crate) struct EncodedColumns(pub Vec<EncodedColumn>);
 impl EncodedColumns {
     fn seek(&self, signal: u32, cursor: &mut usize) -> Option<&EncodedColumn> {
@@ -126,7 +199,7 @@ pub(crate) fn encode(
     for column in &columns.0 {
         let signal = column.signal;
         let total = column.headers.len() + column.values.len();
-        if total < 32 {
+        if total < 32 && column.count < 32 {
             continue;
         }
         let kind_tag = match input.kinds[signal as usize] {
@@ -154,14 +227,37 @@ pub(crate) fn encode(
     }
     let tt = &mut scratch.tt;
     tt.clear();
-    let mut prev = 0u64;
-    for &t in &input.times {
-        varint::put_u64(tt, t.wrapping_sub(prev));
-        prev = t;
-    }
     let tt_c = &mut scratch.tt_c;
     tt_c.clear();
-    compressor.compress_into(comp, tt, tt_c)?;
+    let (&start, &end) = input
+        .times
+        .first()
+        .zip(input.times.last())
+        .ok_or(Error::State("wave block has no timestamps"))?;
+    if input.times.len() > super::IMPLICIT_TICK_LIMIT as usize
+        || end.checked_sub(start) != Some(input.times.len() as u64 - 1)
+    {
+        varint::put_u64(tt, start);
+        let prefix = input
+            .times
+            .iter()
+            .enumerate()
+            .take_while(|&(index, &tick)| tick.checked_sub(start) == Some(index as u64))
+            .count();
+        let suffix = if (8..=super::IMPLICIT_TICK_LIMIT as usize).contains(&prefix)
+            && prefix < input.times.len()
+        {
+            tt.push(0);
+            varint::put_u64(tt, prefix as u64);
+            prefix
+        } else {
+            1
+        };
+        for pair in input.times[suffix - 1..].windows(2) {
+            varint::put_u64(tt, pair[1] - pair[0]);
+        }
+        compressor.compress_into(comp, tt, tt_c)?;
+    }
     let data = &mut scratch.data;
     data.clear();
     let mut index: Vec<(u32, u32, u64)> = Vec::with_capacity(input.dirty_groups.len());
@@ -223,8 +319,8 @@ pub(crate) fn encode(
             };
             if hlen + vlen == 0 || aliased {
                 info.len = 0;
-            } else if one_bit {
-                info.len = hlen as u32;
+            } else if one_bit || column.is_some_and(|c| c.regular_words(input.kinds[s])) {
+                info.len = (hlen + vlen) as u32;
             } else {
                 let (w, full) = entry_width(input.kinds[s], scratch.entry_counts[s], vlen)
                     .unwrap_or((0, false));
@@ -275,7 +371,7 @@ pub(crate) fn encode(
                     continue;
                 }
                 let one_bit = matches!(input.kinds[s], SignalKind::Bits { width: 1, .. });
-                if !one_bit {
+                if info.word != 0 {
                     varint::put_u64(raw, info.word);
                 }
                 let column = columns
@@ -348,10 +444,6 @@ pub(crate) fn encode(
         data.extend_from_slice(run_blobs);
         index.push((grp, (data.len() as u64 - off) as u32, off));
     }
-    let (start, end) = match (input.times.first(), input.times.last()) {
-        (Some(&a), Some(&b)) => (a, b),
-        _ => (0, 0),
-    };
     out.reserve(HEADER_LEN + tt_c.len() + index.len() * INDEX_ENTRY_LEN + n_groups * 4);
     out.extend_from_slice(&start.to_le_bytes());
     out.extend_from_slice(&end.to_le_bytes());

@@ -82,6 +82,7 @@ struct Trace {
     blocks: Vec<Block>,
     pause: Option<(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>)>,
     costs: Vec<u64>,
+    cancel_after_estimate: Option<(usize, Arc<BuildControl>)>,
     output: Option<Arc<OutputProgress>>,
 }
 
@@ -103,6 +104,7 @@ impl Trace {
                 .collect(),
             pause: None,
             costs: vec![1024; 6],
+            cancel_after_estimate: None,
             output: None,
         }
     }
@@ -128,7 +130,16 @@ impl Source for Trace {
         &self.blocks
     }
     fn cost(&self, i: usize) -> Result<u64> {
-        Ok(self.costs[i])
+        let cost = *self
+            .costs
+            .get(i)
+            .ok_or(Error::State("source block unavailable"))?;
+        if let Some((block, control)) = &self.cancel_after_estimate
+            && i == *block
+        {
+            control.cancel();
+        }
+        Ok(cost)
     }
     fn worker(&self) {}
     fn scan(&self, (): &mut (), i: usize, scan: &mut BlockScan) -> Result<()> {
@@ -269,8 +280,7 @@ fn exclusive_scans_reject_actual_growth_that_exceeds_the_budget() {
             bytes: 4096,
         }],
         costs: vec![u64::MAX],
-        pause: None,
-        output: None,
+        ..Trace::new()
     };
     let control = Arc::new(BuildControl::default());
     let error = activity::build_from(
@@ -305,6 +315,29 @@ fn controlled_builds_have_identical_bytes_and_complete_progress() {
         assert_eq!(plain, controlled);
         assert_eq!(control.progress().completed, trace.blocks.len());
         assert_eq!(control.progress().total, trace.blocks.len());
+    }
+}
+
+#[test]
+fn cancelling_during_planning_stops_source_reads_and_leaves_output_empty() {
+    for available in [1, 6] {
+        let control = Arc::new(BuildControl::default());
+        let trace = Trace {
+            costs: vec![1024; available],
+            cancel_after_estimate: Some((available - 1, control.clone())),
+            ..Trace::new()
+        };
+        let options = BuildOptions {
+            control: Some(control),
+            ..Default::default()
+        };
+        let mut output = Vec::new();
+        let result = activity::build_from(&trace, &mut output, &options);
+        assert!(matches!(
+            result,
+            Err(Error::State("activity index build cancelled"))
+        ));
+        assert!(output.is_empty());
     }
 }
 

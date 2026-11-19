@@ -39,6 +39,10 @@ impl<'a> ArgumentColumns<'a> {
 
     pub fn append(&mut self, types: &Types, datatype: TypeId, payload: &[u8]) -> Result<()> {
         types.validate(datatype, payload, self.string_count)?;
+        if types.get(datatype)?.fixed_size.is_some() {
+            self.columns[4].extend_from_slice(payload);
+            return Ok(());
+        }
         let mut row = Cursor::new(payload);
         types.walk(datatype, &mut row, self)?;
         row.done()
@@ -233,6 +237,16 @@ impl<'a> ArgumentReader<'a> {
     }
 
     fn decode<const RETAIN: bool>(&mut self, types: &Types, datatype: TypeId) -> Result<Vec<u8>> {
+        if let Some(size) = types.get(datatype)?.fixed_size {
+            if size as usize > self.max_payload_bytes {
+                return Err(Error::Corrupt("typed payload byte limit exceeded"));
+            }
+            let mut misc = self.columns[4];
+            let bytes = misc.take(size as usize)?;
+            types.validate(datatype, bytes, self.string_count)?;
+            self.columns[4] = misc;
+            return Ok(if RETAIN { bytes.to_vec() } else { Vec::new() });
+        }
         let saved = self.columns;
         let saved_dictionary = self.next_dictionary;
         let mut out = ArgumentOutput::<RETAIN>::default();

@@ -511,12 +511,14 @@ impl Waveform {
                     column.count = 0;
                     column.last_index = 0;
                     column.last_code = 255;
-                    Some(EncodedColumn {
+                    let mut captured = EncodedColumn {
                         signal: signal as u32,
                         count,
                         headers: std::mem::take(&mut column.headers),
                         values: std::mem::take(&mut column.values),
-                    })
+                    };
+                    captured.pack_regular(column.kind);
+                    Some(captured)
                 })
                 .collect(),
         );

@@ -1,7 +1,7 @@
 # VTR file format specification
 
 This document and [TRANSACTIONS.md](TRANSACTIONS.md) specify the current VTR
-wire format, **3.5**, including interned attribute values, scalar pages, and shared text.
+wire format, **4.0**, including interned attribute values, scalar pages, and shared text.
 The C++ package version is independently 6.0. Activity
 sidecars use VTI 4.0. File versions describe bytes, not API or package revisions.
 Readers and recovery tools reject other VTR header versions. Regenerate older
@@ -49,8 +49,8 @@ and trailer are absent while a file is being written or after an interruption.
 | Offset | Bytes | Field |
 | ---: | ---: | --- |
 | 0 | 8 | Magic `89 56 54 52 0d 0a 1a 0a` |
-| 8 | 2 | Major version = 3 |
-| 10 | 2 | Minor version = 5 |
+| 8 | 2 | Major version = 4 |
+| 10 | 2 | Minor version = 0 |
 | 12 | 4 | Flags = 0 |
 | 16 | 16 | Nonzero recording identity, opaque bytes |
 
@@ -369,13 +369,23 @@ u32  group_size
 u32  n_dirty         number of dirty groups
 u32  n_groups        ceil(n_signals / group_size)
 u32  tt_len          byte length of the time table blob
-bytes[tt_len] time_table   compressed blob (3.1) of n_times varints: first absolute time, then deltas
+bytes[tt_len] time_table   omitted for an implicit clock, otherwise compressed first time and deltas
 n_dirty x { u32 group, u32 clen, u64 offset }   dirty index, ascending by group;
                                                 offset is relative to the start of the group area
 n_groups x u32       prev-dirty table: for every group, the index of the previous
                      block in which the group was dirty, or 0xFFFFFFFF
 group containers     concatenated; `clen` bytes each
 ```
+
+A zero-length time table represents consecutive ticks starting at `start_time`.
+It requires `end_time - start_time = n_times - 1` and 1 through 2²⁰ ticks.
+The count bound limits expansion when an API requests a materialized table.
+An explicit time table starts with the absolute first tick as a varint and
+continues with positive varint deltas. A zero immediately after the first
+tick introduces a varint prefix length, from 2 through 1,048,576 and
+strictly less than the block's timestamp count. The prefix advances one
+tick per sample, including the first sample. The remaining deltas start
+from the last tick of the prefix.
 
 Block indices are 0-based positions among the SIGNAL_BLOCK sections of the
 file. The prev-dirty table lets a reader locate the most recent block that
@@ -439,7 +449,23 @@ duplicate suppression off, X/Z/U/W/L/H/- codes, or a previous code above
 1). A two-state signal in a running simulation therefore costs one byte
 per change for deltas up to 63.
 
-*All other kinds*: the column is `varint header_word`, then `header_len`
+A leading zero byte selects a periodic binary column. Three varints follow:
+the number of samples (2 through 1,048,576), the explicit first entry
+(with binary logic code), and a positive stride in time-table indices.
+The code alternates at each successive sample. The last index must fit
+the time table and the column ends after the stride.
+
+*Regularly sampled two-state words (2 through 64 bits)* can use a leading
+zero byte followed by three varints (sample count, first time-table index
+and positive index stride) and a mode byte. The count is 2 through
+1,048,576 and the last index must fit the block. Mode 0 stores contiguous
+little-endian values with zero padding. Mode 1 stores arithmetic runs as
+varint length and initial value, plus a varint increment when length
+exceeds one. Each run has positive length, the lengths sum to the sample
+count, and both operands fit the declared bit width. Addition wraps at
+that width. These columns have their own value encoding.
+
+*All other columns*: the column is `varint header_word`, then `header_len`
 bytes of entry headers, then the values concatenated in the same order,
 where `header_word = (header_len << 2) | (eligible << 1) | full`.
 Keeping headers and values in separate streams lets the compressor see

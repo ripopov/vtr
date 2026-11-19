@@ -320,6 +320,39 @@ impl Index {
                         .filter(|&value| value <= u64::from(closed))
                         .ok_or(Error::Corrupt("activity closed count mismatch"))?;
                 }
+                let stretches = usize::try_from(head >> 1)
+                    .map_err(|_| Error::Corrupt("activity stretch count overflow"))?;
+                if entry.kind == 2 && cols[3..].iter().any(|col| stretches > col.remaining()) {
+                    return Err(Error::Corrupt("activity stretch count exceeds page"));
+                }
+                if retain && stretches != 0 {
+                    let list = &mut index.signals[signal];
+                    let needed = list
+                        .len()
+                        .checked_add(stretches)
+                        .ok_or(Error::Corrupt("activity stretch count overflow"))?;
+                    if needed > list.capacity() {
+                        // The tail is the last allocation for this signal.
+                        let capacity = if entry.kind == 3 {
+                            needed
+                        } else {
+                            let old = list.capacity();
+                            needed.max(
+                                old.saturating_add(old / 2)
+                                    .min(needed.checked_next_power_of_two().unwrap_or(needed)),
+                            )
+                        };
+                        used = used
+                            .checked_add(
+                                ((capacity - list.capacity()) as u64)
+                                    .saturating_mul(std::mem::size_of::<Stretch>() as u64),
+                            )
+                            .ok_or(Error::Corrupt("activity memory overflow"))?;
+                        admit(used.saturating_add(raw.capacity() as u64))?;
+                        list.try_reserve_exact(capacity - list.len())
+                            .map_err(|_| Error::Corrupt("activity allocation failed"))?;
+                    }
+                }
                 for _ in 0..head >> 1 {
                     checkpoint().await?;
                     let begin =
@@ -342,18 +375,6 @@ impl Index {
                     }
                     if retain {
                         let list = &mut index.signals[signal];
-                        if list.len() == list.capacity() {
-                            let growth = list.capacity().max(1);
-                            used =
-                                used.checked_add(
-                                    (growth as u64)
-                                        .saturating_mul(std::mem::size_of::<Stretch>() as u64),
-                                )
-                                .ok_or(Error::Corrupt("activity memory overflow"))?;
-                            admit(used.saturating_add(raw.capacity() as u64))?;
-                            list.try_reserve_exact(growth)
-                                .map_err(|_| Error::Corrupt("activity allocation failed"))?;
-                        }
                         list.push(Stretch {
                             start: begin,
                             end,

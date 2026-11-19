@@ -3,6 +3,7 @@
 #include "format.h"
 #include "scalar_page.h"
 #include "transaction_memory.h"
+#include <bitset>
 #include <unordered_set>
 
 namespace vtr::detail::engine {
@@ -47,7 +48,7 @@ bool matches_query(TransactionQuery query, const Transaction& tx) {
                         [&](const auto& stage) { return stage.id == *query.embedded_id; }));
 }
 
-void add_owner(TransactionBounds& b, const Transaction& tx) {
+[[gnu::always_inline]] inline void add_owner(TransactionBounds& b, const Transaction& tx) {
     bool first = b.transactions++ == 0;
     extend(b.min_id, b.max_id, tx.id, first);
     if (first) {
@@ -584,15 +585,29 @@ Bytes encode_transaction_block(std::uint64_t number, const Types& types,
     };
 
     d::HashMap<GeneratorId, Binding> local;
+    std::bitset<256> seen_prefix;
+    bool scalar = numeric.values.empty() && relations.empty() && !transactions.empty();
+    TypeId scalar_type = 0;
     RecordId first = UINT64_MAX, last = 0;
     for (const auto& tx : transactions) {
         first = std::min(first, tx.id);
         last = std::max(last, tx.id);
-        auto [binding, inserted] = local.try_emplace(tx.generator);
-        if (inserted) {
-            binding->second.generator = generators[tx.generator];
-            generator_ids.push_back(tx.generator);
+        if (tx.generator >= seen_prefix.size() || !seen_prefix[tx.generator]) {
+            auto [binding, inserted] = local.try_emplace(tx.generator);
+            if (inserted) {
+                const auto& generator = generators[tx.generator];
+                binding->second.generator = generator;
+                if (generator_ids.empty())
+                    scalar_type = generator.payload_type;
+                scalar = scalar && generator.kind == RecordKind::ordinary &&
+                         generator.payload_type == scalar_type;
+                generator_ids.push_back(tx.generator);
+            }
+            if (tx.generator < seen_prefix.size())
+                seen_prefix.set(tx.generator);
         }
+        scalar = scalar && tx.attributes.empty() && tx.events.empty() && tx.stages.empty() &&
+                 tx.child_blocks.empty();
     }
     if (!transactions.empty()) {
         if (last - first < transactions.size() * 4) {
@@ -727,9 +742,9 @@ Bytes encode_transaction_block(std::uint64_t number, const Types& types,
             unmeasured_upper = 0;
         }
     };
-    TypeId scalar_type = 0;
-    if (numeric.values.empty() && relations.empty() &&
-        scalar_page::eligible(types, generators, transactions, scalar_type)) {
+    if (scalar && types[scalar_type].unsigned_words && types[scalar_type].fixed_size &&
+        *types[scalar_type].fixed_size <= 2048) {
+        std::vector<std::uint64_t> values;
         const auto columns = 6 + *types[scalar_type].fixed_size / 8;
         const auto overhead = 9 + columns;
         const auto per_page = std::max<std::size_t>(
@@ -740,11 +755,18 @@ Bytes encode_transaction_block(std::uint64_t number, const Types& types,
                 first, std::min(per_page, sorted.size() - first));
             TransactionBounds b;
             for (const auto* tx : rows) {
-                valid(*tx, generators[tx->generator], string_count);
-                add(b, *tx);
+                require(valid_identity_and_classification(*tx) && tx->end >= tx->begin,
+                        "invalid scalar identity/time/classification");
+                add_owner(b, *tx);
             }
-            auto raw = scalar_page::encode(types, scalar_type, rows,
-                                           [&](auto g) { return local.at(g).local; });
+            const bool dense =
+                generator_ids.back() - generator_ids.front() == generator_ids.size() - 1;
+            auto raw = scalar_page::encode(
+                types, scalar_type, rows,
+                [&](GeneratorId id) {
+                    return dense ? id - generator_ids.front() : local.at(id).local;
+                },
+                values);
             auto packed = d::compress(raw, policy.codec, policy.compression_level);
             TransactionPage page;
             static_cast<TransactionBounds&>(page) = b;
@@ -835,6 +857,7 @@ TransactionBlockView::TransactionBlockView(View encoded, const Types& types,
     auto generator_count = r.fixed<std::uint32_t>(), page_count = r.fixed<std::uint32_t>();
     require(generator_count <= r.data.size() / 4 && page_count != 0,
             "invalid transaction table count");
+    generator_ids_.reserve(generator_count);
     for (std::uint32_t i = 0; i < generator_count; ++i) {
         auto id = r.fixed<std::uint32_t>();
         const auto& gen = generators_[id];
@@ -842,12 +865,17 @@ TransactionBlockView::TransactionBlockView(View encoded, const Types& types,
         require((gen.kind == RecordKind::ordinary || gen.kind == RecordKind::clock) &&
                     (generator_ids_.empty() || generator_ids_.back() < id),
                 "invalid transaction generator table");
+        if (i == 0 && gen.kind == RecordKind::ordinary)
+            common_scalar_type_ = gen.payload_type;
+        else if (gen.kind != RecordKind::ordinary || common_scalar_type_ != gen.payload_type)
+            common_scalar_type_.reset();
         generator_ids_.push_back(id);
     }
     require((bounds_.transactions != 0) == !generator_ids_.empty() &&
                 page_count <= r.data.size() / 124,
             "invalid transaction page count");
     std::uint64_t blob_end = 0, previous_id = 0;
+    pages_.reserve(page_count);
     bool relation_only = false;
     TransactionBounds aggregate;
     for (std::uint32_t i = 0; i < page_count; ++i) {
@@ -910,7 +938,8 @@ void TransactionBlockView::activity(
                     "invalid activity scalar type");
             std::array<View, 4> planes;
             for (std::size_t col = 0; col < 6 + *types_[datatype].fixed_size / 8; ++col) {
-                auto width = r.byte();
+                auto descriptor = r.byte();
+                auto width = col >= 6 ? descriptor & ~16u : descriptor;
                 require(width <= 8, "invalid activity scalar width");
                 auto data = r.take(std::size_t(width) * count);
                 if (col < 4) {
@@ -989,12 +1018,15 @@ Bytes TransactionBlockView::read_page(const TransactionPage& page) const {
     return raw;
 }
 
-std::vector<GeneratorId> TransactionBlockView::page_generators(View raw,
-                                                               const TransactionPage& page) const {
-    std::vector<bool> present(generator_ids_.size());
+std::optional<std::vector<GeneratorId>>
+TransactionBlockView::page_generators(View raw, const TransactionPage& page) const {
+    std::vector<std::uint8_t> present(generator_ids_.size());
+    std::size_t distinct = 0;
     const auto mark = [&](std::uint64_t local) {
         require(local < present.size(), "invalid local generator index");
-        present[local] = true;
+        distinct += !present[local];
+        present[local] = 1;
+        return distinct == present.size();
     };
     if (!raw.empty() && raw[0] == 2) {
         Cursor cursor(raw);
@@ -1020,11 +1052,22 @@ std::vector<GeneratorId> TransactionBlockView::page_generators(View raw,
             if (column == 1)
                 generators = bytes;
         }
-        for (std::size_t row = 0; row < count; ++row) {
-            std::uint64_t local = 0;
-            for (unsigned byte = 0; byte < width; ++byte)
-                local |= std::uint64_t(generators[std::size_t(byte) * count + row]) << (byte * 8);
-            mark(local);
+        if (width <= 1) {
+            if (!width)
+                mark(0);
+            else
+                for (auto local : generators)
+                    if (mark(local))
+                        return std::nullopt;
+        } else {
+            for (std::size_t row = 0; row < count; ++row) {
+                std::uint64_t local = 0;
+                for (unsigned byte = 0; byte < width; ++byte)
+                    local |= std::uint64_t(generators[std::size_t(byte) * count + row])
+                             << (byte * 8);
+                if (mark(local))
+                    return std::nullopt;
+            }
         }
     } else {
         auto columns = d::unpack_columns<33>(raw);
@@ -1032,7 +1075,10 @@ std::vector<GeneratorId> TransactionBlockView::page_generators(View raw,
             mark(columns[1].var());
         columns[1].done();
     }
+    if (distinct == present.size())
+        return std::nullopt;
     std::vector<GeneratorId> result;
+    result.reserve(distinct);
     for (std::size_t i = 0; i < present.size(); ++i)
         if (present[i])
             result.push_back(generator_ids_[i]);
@@ -1047,22 +1093,20 @@ bool TransactionBlockView::decode_raw_page(
     if (!raw.empty() && raw[0] == 2) {
         require(!page.relations, "scalar page contains relations");
         TransactionBounds actual;
-        RecordId previous = 0;
-        // Keep bounds and validation outside the numeric loop to limit register pressure.
-        const auto visit = [&](const auto& tx) __attribute__((noinline)) {
+        const bool include = !query || !query->embedded_id;
+        const auto visit = [&](const auto& tx, bool selected) {
             require(valid_identity_and_classification(tx),
                     "invalid scalar identity or classification");
-            require(tx.id > previous, "unordered scalar IDs");
-            previous = tx.id;
             add_owner(actual, tx);
-            return !query || matches_query(*query, tx) ? visit_tx(tx) : true;
+            return !selected || !include || visit_tx(tx);
         };
         bool complete =
             query && query->filters_owners()
                 ? scalar_page::decode<true>(raw, types_, generators_, generator_ids_,
-                                            page.transactions, max_payload_bytes_, visit, query)
+                                            page.transactions, max_payload_bytes_, visit, query,
+                                            common_scalar_type_)
                 : scalar_page::decode(raw, types_, generators_, generator_ids_, page.transactions,
-                                      max_payload_bytes_, visit);
+                                      max_payload_bytes_, visit, {}, common_scalar_type_);
         if (!complete) {
             return false;
         }

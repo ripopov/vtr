@@ -86,14 +86,17 @@ inline void blob(Bytes& out, std::string_view s) {
 }
 
 template <class T> void fixed(Bytes& out, T value) {
-    for (unsigned i = 0; i < sizeof(T); ++i) {
-        out.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
-    }
+    static_assert(std::is_integral_v<T> && sizeof(T) <= 8);
+    append_scalar(out, static_cast<std::uint64_t>(value), sizeof(T));
 }
 
 template <class T> T load(View p) {
     require(p.size() >= sizeof(T), "truncated fixed integer");
     T result = 0;
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(&result, p.data(), sizeof(T));
+        return result;
+    }
     for (unsigned i = 0; i < sizeof(T); ++i) {
         result |= static_cast<T>(p[i]) << (8 * i);
     }
@@ -186,7 +189,8 @@ Bytes default_value(SignalKind kind);
 Bytes repack(View bytes, std::uint32_t width, std::uint8_t from, std::uint8_t to);
 void validate_kind(SignalKind kind);
 using Section = ContainerSection;
-inline constexpr std::uint16_t format_major = 3, format_minor = 5;
+inline constexpr std::uint32_t implicit_tick_limit = 1 << 20;
+inline constexpr std::uint16_t format_major = 4, format_minor = 0;
 inline constexpr std::array<std::uint8_t, 8> magic{0x89, 'V', 'T', 'R', 13, 10, 26, 10};
 inline constexpr std::array<std::uint8_t, 8> trailer{'V', 'T', 'R', '_', 'E', 'N', 'D', 0};
 using AttributeColumns = std::array<Bytes, 7>;

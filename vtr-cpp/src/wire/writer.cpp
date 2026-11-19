@@ -26,52 +26,58 @@ struct WaveColumn {
     std::size_t count = 0, compact_count = 0;
     Bytes headers, values;
     Bytes last, frame;
-};
+    std::uint64_t repeated_header = UINT64_MAX;
 
-Bytes dictionary(View values, std::size_t width) {
-    Bytes dict, codes;
-    if (width == 1) {
-        std::array<std::uint16_t, 256> ids{};
-        std::uint16_t count = 0;
-        codes.reserve(values.size());
-        for (auto value : values) {
-            auto& id = ids[value];
-            if (!id) {
-                id = ++count;
-                dict.push_back(value);
-            }
-            codes.push_back(static_cast<std::uint8_t>(id - 1));
+    // All two-state words up to 64 bits enter through emit_scalar. Fixed-size
+    // stores may overlap the next word; the encoder only sees the written prefix.
+    void scalar(std::uint64_t value) {
+        const auto width = last.size();
+        const auto offset = count * width;
+        if (values.size() - offset < sizeof(value)) [[unlikely]] {
+            require(offset <= values.max_size() - sizeof(value), "waveform column too large",
+                    ErrorCode::encoding);
+            const auto growth = std::min(values.size(), values.max_size() - values.size());
+            values.resize(std::max(offset + sizeof(value), values.size() + growth));
         }
-        Bytes out;
-        put(out, count);
-        append(out, dict);
-        append(out, codes);
-        return out;
+        if constexpr (std::endian::native == std::endian::little)
+            std::memcpy(values.data() + offset, &value, sizeof(value));
+        else
+            for (std::size_t i = 0; i < width; ++i)
+                values[offset + i] = static_cast<std::uint8_t>(value >> (8 * i));
     }
-    HashMap<std::string_view, std::uint8_t> ids;
-    auto capacity = std::min<std::size_t>(values.size() / width, 256);
-    ids.reserve(capacity);
-    dict.reserve(capacity * width);
-    codes.reserve(capacity);
-    for (std::size_t i = 0; i < values.size(); i += width) {
-        std::string_view key(reinterpret_cast<const char*>(values.data() + i), width);
-        auto [it, inserted] = ids.try_emplace(key, static_cast<std::uint8_t>(ids.size()));
-        if (inserted) {
-            if (ids.size() > 256) {
-                Bytes out{0};
-                append(out, values);
-                return out;
-            }
-            append(dict, values.subspan(i, width));
+
+    void expand_headers(Bytes& out) const {
+        if (count < 3 || repeated_header == UINT64_MAX)
+            return;
+        if (repeated_header < 128) {
+            out.insert(out.end(), count - 2, static_cast<std::uint8_t>(repeated_header));
+        } else {
+            for (std::size_t i = 2; i < count; ++i)
+                put(out, repeated_header);
         }
-        codes.push_back(it->second);
     }
-    Bytes out;
-    put(out, ids.size());
-    append(out, dict);
-    append(out, codes);
-    return out;
-}
+
+    std::size_t header_bytes() const {
+        if (count < 3 || repeated_header == UINT64_MAX)
+            return headers.size();
+        const auto width = std::max(1u, (unsigned(std::bit_width(repeated_header)) + 6) / 7);
+        return headers.size() + (count - 2) * width;
+    }
+
+    void header(std::uint64_t entry) {
+        if (count >= 2) {
+            if (entry == repeated_header)
+                return;
+            if (repeated_header != UINT64_MAX) {
+                expand_headers(headers);
+                repeated_header = UINT64_MAX;
+            }
+        } else if (count == 1) {
+            repeated_header = entry;
+        }
+        put(headers, entry);
+    }
+};
 
 std::size_t value_width(const WaveColumn& c) {
     if (c.kind.type == SignalKind::real) {
@@ -88,26 +94,140 @@ std::size_t value_width(const WaveColumn& c) {
     return 0;
 }
 
-Bytes make_column(const WaveColumn& c, unsigned xform) {
-    Bytes out;
-    if (!c.count) {
-        return out;
+std::uint64_t wave_word(const std::uint8_t* data, std::size_t width) {
+    if constexpr (std::endian::native == std::endian::little) {
+        switch (width) {
+        case 1:
+            return *data;
+        case 2: {
+            std::uint16_t v;
+            std::memcpy(&v, data, 2);
+            return v;
+        }
+        case 4: {
+            std::uint32_t v;
+            std::memcpy(&v, data, 4);
+            return v;
+        }
+        case 8: {
+            std::uint64_t v;
+            std::memcpy(&v, data, 8);
+            return v;
+        }
+        }
     }
+    std::uint64_t result = 0;
+    for (std::size_t b = 0; b < width; ++b)
+        result |= std::uint64_t(data[b]) << (8 * b);
+    return result;
+}
+
+// A repeated finite difference identifies counters and addresses without running
+// trial compressors on unrelated columns in the same waveform group.
+bool use_delta(View values, std::size_t width) {
+    if (!width || width > 8 || values.size() < width * 5)
+        return false;
+    const auto samples = std::min<std::size_t>(values.size() / width, 24);
+    auto word = [&](std::size_t index) { return wave_word(values.data() + index * width, width); };
+    auto previous = word(0);
+    std::uint64_t last_delta = 0;
+    std::size_t repeated = 0;
+    for (std::size_t i = 1; i < samples; ++i) {
+        auto value = word(i);
+        auto delta = value - previous;
+        repeated += i > 1 && delta == last_delta;
+        previous = value;
+        last_delta = delta;
+    }
+    return repeated * 2 >= samples - 2;
+}
+
+bool append_regular_words(Bytes& out, const WaveColumn& column, std::size_t width) {
+    if (column.count < 16 || column.count > implicit_tick_limit ||
+        column.kind.type != SignalKind::bits || column.kind.states != 2 || width > 8 || !width)
+        return false;
+    Cursor headers(column.headers);
+    const auto first = headers.var() >> 1;
+    const auto step = column.repeated_header;
+    if (step == UINT64_MAX || !(step & 1) || step < 3)
+        return false;
+
+    out.push_back(0);
+    put(out, column.count);
+    put(out, first);
+    put(out, step >> 1);
+    const auto mode = out.size();
+    out.push_back(0);
+    if (use_delta(column.values, width)) {
+        auto value = [&](std::size_t i) {
+            return wave_word(column.values.data() + i * width, width);
+        };
+        const auto mask = UINT64_MAX >> (64 - column.kind.width);
+        std::size_t start = 0;
+        while (start < column.count && out.size() - mode <= column.values.size()) {
+            const auto initial = value(start);
+            auto end = start + 1;
+            auto previous = initial;
+            std::uint64_t stride = 0;
+            if (end < column.count) {
+                previous = value(end++);
+                stride = (previous - initial) & mask;
+                while (end < column.count) {
+                    auto next = value(end);
+                    if (((next - previous) & mask) != stride)
+                        break;
+                    previous = next;
+                    ++end;
+                }
+            }
+            put(out, end - start);
+            put(out, initial);
+            if (end - start > 1)
+                put(out, stride);
+            start = end;
+        }
+        if (start == column.count && out.size() - mode <= column.values.size()) {
+            out[mode] = 1;
+            return true;
+        }
+        out.resize(mode + 1);
+    }
+    append(out, column.values);
+    return true;
+}
+
+void append_column(Bytes& out, const WaveColumn& c) {
+    if (!c.count)
+        return;
     if (c.kind.type == SignalKind::bits && c.kind.width == 1) {
-        return c.headers;
+        if (c.count >= 16 && c.count <= implicit_tick_limit && c.repeated_header != UINT64_MAX) {
+            Cursor entries(c.headers);
+            auto first = entries.var();
+            auto step = c.repeated_header;
+            if ((first & 31) <= 3 && (first & 1) && step && !(step & 1)) {
+                out.push_back(0);
+                put(out, c.count);
+                put(out, first);
+                put(out, step >> 1);
+                return;
+            }
+        }
+        append(out, c.headers);
+        c.expand_headers(out);
+        return;
     }
     auto width = value_width(c);
-    put(out, (c.headers.size() << 2) | (width ? 2 : 0) |
-                 (width && !c.compact_count && c.kind.type == SignalKind::bits ? 1 : 0));
+    if (append_regular_words(out, c, width))
+        return;
+    bool delta = use_delta(c.values, width);
+    put(out, (c.header_bytes() << 2) | (delta ? 2 : 0) |
+                 (delta && !c.compact_count && c.kind.type == SignalKind::bits ? 1 : 0));
     append(out, c.headers);
-    if (!width || !xform) {
+    c.expand_headers(out);
+    if (delta)
+        append(out, transform(c.values, width, 2, false));
+    else
         append(out, c.values);
-    } else if (xform == 4) {
-        append(out, dictionary(c.values, width));
-    } else {
-        append(out, transform(c.values, width, xform, false));
-    }
-    return out;
 }
 
 struct EncodedWave {
@@ -130,58 +250,75 @@ struct EncodedWave {
     }
 };
 
+struct CapturedTimes {
+    Time first = 0, last = 0;
+    std::uint32_t count = 0;
+    Bytes deltas;
+
+    void write_prefix(Bytes& out) const {
+        put(out, first);
+        if (count == 2)
+            put(out, last - first);
+        else
+            out.insert(out.end(), count - 1, 1);
+    }
+
+    void append_time(Time time) {
+        if (!count)
+            first = time;
+        else if (count >= 2 && (!deltas.empty() || time - last != 1 || last - first != count - 1)) {
+            if (deltas.empty()) {
+                if (count >= 8 && count <= implicit_tick_limit && last - first == count - 1) {
+                    put(deltas, first);
+                    deltas.push_back(0);
+                    put(deltas, count);
+                } else {
+                    write_prefix(deltas);
+                }
+            }
+            put(deltas, time - last);
+        }
+        last = time;
+        ++count;
+    }
+
+    void clear() {
+        count = 0;
+        deltas.clear();
+    }
+
+    Bytes encoded(const WriterOptions& options) const {
+        if (!deltas.empty())
+            return compress(deltas, options.codec, options.compression_level);
+        if (count <= implicit_tick_limit && last - first == count - 1)
+            return {};
+        Bytes explicit_deltas;
+        write_prefix(explicit_deltas);
+        return compress(explicit_deltas, options.codec, options.compression_level);
+    }
+};
+
 struct WaveEncoder {
     const WriterOptions& options;
     std::span<const WaveColumn> waves;
-    std::span<const Time> times;
+    const CapturedTimes& times;
     std::span<const Id> previous_dirty;
 
-    Bytes run(std::size_t first, std::size_t end, const std::vector<bool>& alias,
-              unsigned& selected) {
-        Bytes sample;
-        for (auto s = first; s < end; ++s) {
-            if (!alias[s]) {
-                auto w = value_width(waves[s]);
-                if (!w) {
-                    continue;
-                }
-                auto& v = waves[s].values;
-                auto n = std::min<std::size_t>(v.size() / w, 128);
-                append(sample, View(v).first(n * w));
-            }
+    Bytes run(std::size_t first, std::size_t end, const std::vector<bool>& alias) {
+        // Leave room for the column lengths so the compressor can consume the
+        // encoded columns in place, even when their varints have different widths.
+        const auto prefix = (end - first) * 10;
+        Bytes raw(prefix), lengths;
+        lengths.reserve(end - first);
+        for (auto signal = first; signal < end; ++signal) {
+            const auto start = raw.size();
+            if (!alias[signal])
+                append_column(raw, waves[signal]);
+            put(lengths, raw.size() - start);
         }
-        auto best = compress(sample, options.codec, options.compression_level).size();
-        selected = 0;
-        for (unsigned x = 1; x <= 4 && !sample.empty(); ++x) {
-            Bytes candidate;
-            for (auto s = first; s < end; ++s) {
-                if (!alias[s]) {
-                    auto w = value_width(waves[s]);
-                    if (!w) {
-                        continue;
-                    }
-                    auto& v = waves[s].values;
-                    auto n = std::min<std::size_t>(v.size() / w, 128);
-                    auto part = View(v).first(n * w);
-                    append(candidate, x == 4 ? dictionary(part, w) : transform(part, w, x, false));
-                }
-            }
-            auto size = compress(candidate, options.codec, options.compression_level).size();
-            if (size * 100 < best * (x == 4 ? 80 : 96)) {
-                best = size;
-                selected = x;
-            }
-        }
-        std::vector<Bytes> columns;
-        Bytes raw;
-        for (auto s = first; s < end; ++s) {
-            columns.push_back(alias[s] ? Bytes{} : make_column(waves[s], selected));
-            put(raw, columns.back().size());
-        }
-        for (auto& c : columns) {
-            append(raw, c);
-        }
-        return compress(raw, options.codec, options.compression_level);
+        auto start = prefix - lengths.size();
+        std::copy(lengths.begin(), lengths.end(), raw.begin() + start);
+        return compress(View(raw).subspan(start), options.codec, options.compression_level);
     }
 
     EncodedWave encode() {
@@ -198,14 +335,27 @@ struct WaveEncoder {
             if (waves[s].count) {
                 auto& c = waves[s];
                 auto hash_bytes = [](const Bytes& b) {
-                    return StringHash{}({reinterpret_cast<const char*>(b.data()), b.size()});
+                    if (b.empty())
+                        return std::uint64_t{0};
+                    std::string_view bytes(reinterpret_cast<const char*>(b.data()), b.size());
+                    if (bytes.size() <= 128)
+                        return std::uint64_t(StringHash{}(bytes));
+                    return std::uint64_t(
+                        StringHash{}(bytes.substr(0, 64)) ^
+                        std::rotl(StringHash{}(bytes.substr(bytes.size() - 64)), 23) ^
+                        bytes.size());
                 };
-                auto hash = hash_bytes(c.headers) ^ std::rotl(hash_bytes(c.values), 17);
+                auto hash = hash_bytes(c.headers) ^ std::rotl(hash_bytes(c.values), 17) ^ c.count ^
+                            std::rotl(c.repeated_header, 7);
                 auto [entry, inserted] = duplicates.try_emplace(hash, none);
                 (void)inserted;
-                for (auto other = entry->second; other != none; other = next_candidate[other]) {
-                    if (waves[other].kind == c.kind && waves[other].headers == c.headers &&
-                        waves[other].values == c.values) {
+                // Limit comparisons when many unequal columns share the sampled prefix and suffix.
+                unsigned remaining = 8;
+                for (auto other = entry->second; other != none && remaining--;
+                     other = next_candidate[other]) {
+                    if (waves[other].kind == c.kind && waves[other].count == c.count &&
+                        waves[other].repeated_header == c.repeated_header &&
+                        waves[other].headers == c.headers && waves[other].values == c.values) {
                         alias_of[s] = other;
                         alias[s] = true;
                         break;
@@ -258,12 +408,10 @@ struct WaveEncoder {
                 auto stop = begin;
                 std::size_t size = 0;
                 do {
-                    size += waves[stop].headers.size() + waves[stop].values.size() + 10;
+                    size += waves[stop].header_bytes() + waves[stop].values.size() + 10;
                     ++stop;
                 } while (stop < end && stop - begin < 64 && size < 65536);
-                unsigned x;
-                auto data = run(begin, stop, alias, x);
-                runs.push_back({stop - begin, x, std::move(data)});
+                runs.push_back({stop - begin, 2, run(begin, stop, alias)});
                 begin = stop;
             }
             put(container, runs.size());
@@ -272,22 +420,22 @@ struct WaveEncoder {
                 put(container, r.x);
                 put(container, r.bytes.size());
             }
-            for (auto& r : runs) {
-                append(container, r.bytes);
+            auto length = container.size();
+            for (const auto& r : runs) {
+                require(r.bytes.size() <= container.max_size() - length,
+                        "wave group size overflow");
+                length += r.bytes.size();
             }
+            container.reserve(length);
+            for (const auto& r : runs)
+                append(container, r.bytes);
             containers.push_back(std::move(container));
         }
-        Bytes tt;
-        Time prev = 0;
-        for (auto t : times) {
-            put(tt, t - prev);
-            prev = t;
-        }
-        tt = compress(tt, options.codec, options.compression_level);
+        auto tt = times.encoded(options);
         Bytes payload;
-        fixed(payload, times.front());
-        fixed(payload, times.back());
-        fixed<std::uint32_t>(payload, times.size());
+        fixed(payload, times.first);
+        fixed(payload, times.last);
+        fixed<std::uint32_t>(payload, times.count);
         fixed<std::uint32_t>(payload, waves.size());
         fixed(payload, options.group_size);
         fixed<std::uint32_t>(payload, dirty.size());
@@ -319,6 +467,7 @@ void reset_column(WaveColumn& c) {
     c.count = c.compact_count = 0;
     c.last_index = 0;
     c.last_code = 255;
+    c.repeated_header = UINT64_MAX;
 }
 
 std::size_t wave_add(std::size_t a, std::size_t b) {
@@ -332,21 +481,21 @@ std::size_t wave_mul(std::size_t a, std::size_t b) {
 struct WaveBatch {
     WriterOptions options;
     std::vector<WaveColumn> waves;
-    std::vector<Time> times;
+    CapturedTimes times;
     std::vector<Id> previous_dirty;
 
     std::size_t charge() const {
-        auto owned = wave_add(
-            wave_mul(waves.capacity(), sizeof(WaveColumn)),
-            wave_add(wave_mul(times.capacity(), 8), wave_mul(previous_dirty.capacity(), 4)));
+        auto owned =
+            wave_add(wave_mul(waves.capacity(), sizeof(WaveColumn)),
+                     wave_add(times.deltas.capacity(), wave_mul(previous_dirty.capacity(), 4)));
         auto encoded =
-            wave_add(4096, wave_add(wave_mul(times.size(), 10), wave_mul(waves.size(), 128)));
+            wave_add(4096, wave_add(wave_mul(times.count, 10), wave_mul(waves.size(), 128)));
         for (const auto& column : waves) {
             for (auto bytes :
                  {column.frame.capacity(), column.headers.capacity(), column.values.capacity()}) {
                 owned = wave_add(owned, bytes);
             }
-            for (auto bytes : {column.frame.size(), column.headers.size(), column.values.size()}) {
+            for (auto bytes : {column.frame.size(), column.header_bytes(), column.values.size()}) {
                 encoded = wave_add(encoded, wave_mul(bytes, 2));
             }
         }
@@ -381,7 +530,7 @@ struct Writer::Impl {
     std::vector<std::string> values;
     HashMap<std::string, Id> interned_values;
     std::size_t written_values = 0;
-    std::vector<Time> times;
+    CapturedTimes times;
     std::vector<std::pair<Time, bool>> blackout;
     std::vector<std::uint32_t> previous_dirty;
     std::uint32_t block_index = 0;
@@ -502,6 +651,7 @@ struct Writer::Impl {
             }
         }
         Bytes header;
+        header.reserve(24);
         fixed(header, kind);
         fixed(header, flags);
         fixed(header, length);
@@ -620,8 +770,8 @@ struct Writer::Impl {
                     put(raw, n.payload_type);
                     break;
                 case Node::enum_table:
-                    put(raw, n.entries.size());
-                    for (auto [a, b] : n.entries) {
+                    put(raw, n.entries().size());
+                    for (auto [a, b] : n.entries()) {
                         put(raw, a);
                         put(raw, b);
                     }
@@ -646,7 +796,7 @@ struct Writer::Impl {
                     break;
                 }
                 }
-                encode_attrs(raw, n.attrs);
+                encode_attrs(raw, n.attributes());
             }
             section(3, compress(raw, options.codec, options.compression_level), written_nodes,
                     nodes.size() - written_nodes);
@@ -663,7 +813,7 @@ struct Writer::Impl {
     bool wave_full() const {
         return wave_records >= options.block_records ||
                (options.wave_bytes && wave_capture_bytes >= options.wave_bytes) ||
-               times.size() >= UINT32_MAX;
+               times.count >= UINT32_MAX;
     }
 
     void prepare_wave_change() {
@@ -687,21 +837,21 @@ struct Writer::Impl {
                 return;
             }
             p.prepare_wave_change();
-            if (p.times.empty()) {
-                p.times.push_back(p.now);
+            if (p.times.count == 0) {
+                p.times.append_time(p.now);
                 p.capture_bytes(8);
             }
-            auto index = static_cast<std::uint32_t>(p.times.size() - 1);
+            auto index = static_cast<std::uint32_t>(p.times.count - 1);
             auto delta = std::uint64_t(index - c.last_index);
             if (k.width == 1) {
                 auto code = static_cast<std::uint8_t>(value);
-                put(c.headers, c.last_code < 2 && code == (c.last_code ^ 1)
-                                   ? delta << 1
-                                   : (delta << 5) | (code << 1) | 1);
+                c.header(c.last_code < 2 && code == (c.last_code ^ 1)
+                             ? delta << 1
+                             : (delta << 5) | (code << 1) | 1);
                 c.last_code = code;
             } else {
-                put(c.headers, (delta << 1) | 1);
-                append_scalar(c.values, value, c.last.size());
+                c.header((delta << 1) | 1);
+                c.scalar(value);
             }
             c.last_scalar = value;
             c.emitted = true;
@@ -730,21 +880,20 @@ struct Writer::Impl {
             return;
         }
         prepare_wave_change();
-        if (times.empty()) {
-            times.push_back(now);
+        if (times.count == 0) {
+            times.append_time(now);
             capture_bytes(8);
         }
-        auto index = static_cast<std::uint32_t>(times.size() - 1), dt = index - c.last_index;
+        auto index = static_cast<std::uint32_t>(times.count - 1), dt = index - c.last_index;
         if (c.kind.type == SignalKind::bits && c.kind.width == 1) {
             auto code = full[0];
             auto entry = c.last_code < 2 && code == (c.last_code ^ 1)
                              ? std::uint64_t(dt) << 1
                              : (std::uint64_t(dt) << 5) | (code << 1) | 1;
-            put(c.headers, entry);
+            c.header(entry);
             c.last_code = code;
         } else {
-            put(c.headers,
-                c.kind.type == SignalKind::bits ? (std::uint64_t(dt) << 1) | is_compact : dt);
+            c.header(c.kind.type == SignalKind::bits ? (std::uint64_t(dt) << 1) | is_compact : dt);
             if (c.kind.type == SignalKind::varlen) {
                 blob(c.values, full);
             } else {
@@ -768,7 +917,7 @@ struct Writer::Impl {
     }
 
     void flush_waves() {
-        if (times.empty()) {
+        if (times.count == 0) {
             return;
         }
         try {
@@ -778,6 +927,10 @@ struct Writer::Impl {
             const auto groups = static_cast<std::uint32_t>((waves.size() + options.group_size - 1) /
                                                            options.group_size);
             previous_dirty.resize(groups, none);
+            for (auto& c : waves)
+                if (c.kind.type == SignalKind::bits && c.kind.states == 2 && c.kind.width > 1 &&
+                    c.kind.width <= 64)
+                    c.values.resize(c.count * c.last.size());
             if (options.workers) {
                 auto batch = std::make_shared<WaveBatch>();
                 batch->options = options;
@@ -789,6 +942,7 @@ struct Writer::Impl {
                     auto& captured = batch->waves[signal];
                     captured.kind = source.kind;
                     captured.count = source.count;
+                    captured.repeated_header = source.repeated_header;
                     captured.compact_count = source.compact_count;
                     captured.frame = std::move(source.frame);
                     captured.headers = std::move(source.headers);
@@ -802,8 +956,8 @@ struct Writer::Impl {
                 wave_records = 0;
                 wave_capture_bytes = 0;
                 times.clear();
-                handoff->submit({4, 0, batch->times.front(), batch->times.back(), 0},
-                                batch->charge(), [batch] { return batch->encode(); });
+                handoff->submit({4, 0, batch->times.first, batch->times.last, 0}, batch->charge(),
+                                [batch] { return batch->encode(); });
             } else {
                 WaveEncoder encoder{options, waves, times, previous_dirty};
                 auto encoded = encoder.encode();
@@ -811,7 +965,7 @@ struct Writer::Impl {
                 for (const auto& container : encoded.containers) {
                     parts.emplace_back(container);
                 }
-                section_parts(4, parts, times.front(), times.back());
+                section_parts(4, parts, times.first, times.last);
                 for (auto group : encoded.dirty) {
                     previous_dirty[group] = block_index;
                 }
@@ -1003,7 +1157,8 @@ Id Writer::add_enum_table(Id parent, std::string_view name,
     n.kind = Node::enum_table;
     n.parent = parent;
     n.name = intern(name);
-    n.entries.assign(entries.begin(), entries.end());
+    if (!entries.empty())
+        n.ensure_details().entries.assign(entries.begin(), entries.end());
     p.nodes.push_back(std::move(n));
     return static_cast<Id>(p.nodes.size() - 1);
 }
@@ -1014,7 +1169,7 @@ void Writer::node_attr(Id node, Id key, const Value& value) {
     require(node >= p.written_nodes && node < p.nodes.size(), "node is absent or already written",
             ErrorCode::invalid_state);
     p.key(key);
-    auto& attrs = p.nodes[node].attrs;
+    auto& attrs = p.nodes[node].ensure_details().attributes;
     unique_attr(attrs, key);
     validate_value(value, p.strings.size(), p.values.size());
     attrs.push_back({key, value});
@@ -1029,11 +1184,11 @@ void Writer::set_time(Time time) {
         if (p.wave_full())
             p.flush_waves();
         p.now = time;
-        if (p.times.empty() || (p.times.size() == 1 && p.times.back() != time)) {
-            p.times.push_back(time);
+        if (p.times.count == 0 || (p.times.count == 1 && p.times.last != time)) {
+            p.times.append_time(time);
             p.capture_bytes(8);
-        } else {
-            p.times.back() = time;
+        } else if (p.times.count == 2) {
+            p.times.last = time;
         }
         return;
     }
@@ -1041,8 +1196,8 @@ void Writer::set_time(Time time) {
         p.flush_waves();
     }
     p.now = time;
-    if (p.times.empty() || p.times.back() != time) {
-        p.times.push_back(time);
+    if (p.times.count == 0 || p.times.last != time) {
+        p.times.append_time(time);
         p.capture_bytes(8);
     }
 }
@@ -1305,6 +1460,8 @@ void Writer::close() {
     if (p.handoff)
         p.handoff->stop();
     Bytes dir;
+    require(p.directory.size() <= (dir.max_size() - 16) / 48, "directory size overflow");
+    dir.reserve(16 + 48 * p.directory.size());
     fixed<std::uint64_t>(dir, p.directory.size());
     fixed<std::uint64_t>(dir, 0);
     for (auto& s : p.directory) {

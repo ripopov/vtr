@@ -60,9 +60,52 @@ pub(super) fn encode(
         };
         values.clear();
         values.extend(rows.iter().map(|row| value(row)));
+        if column == 0 {
+            for i in (1..values.len()).rev() {
+                values[i] -= values[i - 1];
+            }
+        }
+        if column == 2 {
+            for i in (1..values.len()).rev() {
+                values[i] = crate::varint::zigzag(values[i].wrapping_sub(values[i - 1]) as i64);
+            }
+        }
         let used = values.iter().fold(0, |used, value| used | value);
-        let width = (64 - used.leading_zeros()).div_ceil(8) as usize;
-        out.push(width as u8);
+        let mut width = (64 - used.leading_zeros()).div_ceil(8) as usize;
+        let mut relative = false;
+        if column >= 6 && width > 1 {
+            let difference =
+                |value: u64, id: u64| crate::varint::zigzag(value.wrapping_sub(id) as i64);
+            let used = values
+                .iter()
+                .zip(rows)
+                .fold(0, |used, (&value, row)| used | difference(value, row.id));
+            let bytes = (64 - used.leading_zeros()).div_ceil(8) as usize;
+            if bytes < width {
+                relative = true;
+                width = bytes;
+                for (value, row) in values.iter_mut().zip(rows) {
+                    *value = difference(*value, row.id);
+                }
+            }
+        }
+        if column >= 6 && !relative && (1..16).contains(&used) {
+            let bits = if used < 2 {
+                1u8
+            } else if used < 4 {
+                2
+            } else {
+                4
+            };
+            out.push(9 + bits.trailing_zeros() as u8);
+            for group in values.chunks(8 / usize::from(bits)) {
+                out.push(group.iter().enumerate().fold(0, |byte, (i, &v)| {
+                    byte | (v as u8) << (i * usize::from(bits))
+                }));
+            }
+            continue;
+        }
+        out.push(width as u8 | if relative { 16 } else { 0 });
         let start = out.len();
         out.resize(start + width * rows.len(), 0);
         for (byte, plane) in out[start..].chunks_mut(rows.len()).enumerate() {
@@ -72,6 +115,23 @@ pub(super) fn encode(
         }
     }
     Ok(out)
+}
+
+pub(super) fn plane_length(column: usize, descriptor: u8, count: usize) -> Result<usize> {
+    let width = if column >= 6 {
+        descriptor & !16
+    } else {
+        descriptor
+    };
+    if column >= 6 && (9..=11).contains(&descriptor) {
+        return Ok(count.div_ceil(8 >> (descriptor - 9)));
+    }
+    if width > 8 {
+        return Err(Error::Corrupt("invalid scalar column width"));
+    }
+    usize::from(width)
+        .checked_mul(count)
+        .ok_or(Error::Corrupt("scalar plane size overflow"))
 }
 
 pub(super) fn decode<const SELECTIVE: bool, const IDS: bool>(
@@ -106,17 +166,25 @@ pub(super) fn decode<const SELECTIVE: bool, const IDS: bool>(
     }
     let mut planes = Vec::new();
     let mut widths = Vec::new();
-    for _ in 0..6 + words {
-        let width = cursor.byte()? as usize;
+    let mut relative = Vec::with_capacity(6 + words);
+    for column in 0..6 + words {
+        let descriptor = cursor.byte()?;
+        let predicted = column >= 6 && descriptor & 16 != 0;
+        relative.push(predicted);
+        let width = usize::from(if predicted {
+            descriptor ^ 16
+        } else {
+            descriptor
+        });
+        let data = cursor.take(plane_length(column, descriptor, count)?)?;
         if width > 8 {
-            return Err(Error::Corrupt("invalid scalar column width"));
-        }
-        let data = cursor.take(
-            width
-                .checked_mul(count)
-                .ok_or_else(|| Error::corrupt("scalar plane size overflow"))?,
-        )?;
-        if width != 0 && data[data.len() - count..].iter().all(|byte| *byte == 0) {
+            let used = (count % 8) << (width - 9);
+            if (!used.is_multiple_of(8) && data[data.len() - 1] >> (used % 8) != 0)
+                || data.iter().all(|&b| b == 0)
+            {
+                return Err(Error::Corrupt("invalid packed scalar column"));
+            }
+        } else if width != 0 && data[data.len() - count..].iter().all(|byte| *byte == 0) {
             return Err(Error::Corrupt("noncanonical scalar column width"));
         }
         planes.push(data);
@@ -127,8 +195,15 @@ pub(super) fn decode<const SELECTIVE: bool, const IDS: bool>(
         .iter()
         .map(|&id| generators.get(id))
         .collect::<Result<Vec<_>>>()?;
+    let mut id = 0u64;
+    let mut begin = 0u64;
     for row in 0..count {
         let value = |column: usize| -> u64 {
+            if widths[column] > 8 {
+                let bits = 1 << (widths[column] - 9);
+                let index = row * bits;
+                return u64::from((planes[column][index / 8] >> (index % 8)) & ((1 << bits) - 1));
+            }
             (0..widths[column]).fold(0, |value, byte| {
                 value | u64::from(planes[column][byte * count + row]) << (byte * 8)
             })
@@ -147,12 +222,22 @@ pub(super) fn decode<const SELECTIVE: bool, const IDS: bool>(
         if classification > 255 {
             return Err(Error::Corrupt("scalar classification overflows"));
         }
-        let begin = value(2);
+        let time = value(2);
+        begin = if row == 0 {
+            time
+        } else {
+            begin.wrapping_add(crate::varint::unzigzag(time) as u64)
+        };
         let end = begin
             .checked_add(value(3))
             .ok_or_else(|| Error::corrupt("scalar interval overflows"))?;
+        let distance = value(0);
+        id = id
+            .checked_add(distance)
+            .filter(|_| distance != 0)
+            .ok_or(Error::Corrupt("invalid scalar ID delta"))?;
         let mut tx = Transaction {
-            id: value(0),
+            id,
             parent: value(4),
             generator,
             begin,
@@ -166,8 +251,14 @@ pub(super) fn decode<const SELECTIVE: bool, const IDS: bool>(
             && (!IDS || selected_ids.binary_search(&tx.id).is_ok())
         {
             tx.payload.reserve_exact(words * 8);
-            for column in 6..6 + words {
-                tx.payload.extend_from_slice(&value(column).to_le_bytes());
+            for (column, &predicted) in relative.iter().enumerate().skip(6) {
+                let value = value(column);
+                let word = if predicted {
+                    id.wrapping_add(crate::varint::unzigzag(value) as u64)
+                } else {
+                    value
+                };
+                tx.payload.extend_from_slice(&word.to_le_bytes());
             }
         }
         validate_transaction(&tx, declaration, u64::MAX)?;

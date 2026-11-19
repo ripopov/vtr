@@ -83,8 +83,7 @@ after the generator ID; all records in a segment use that schema. Stable groupin
 uses generator/datatype pairs without synthetic generators. Storage order need
 not preserve the interleaving of different datatypes. Ordinary transactions,
 EVENT and STAGE payloads remain fixed to their generators; embedded records keep
-their attributes-only representation. These declarations require VTR 3.4; older
-assets must be regenerated.
+their attributes-only representation.
 
 ## Rendering
 

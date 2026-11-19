@@ -205,6 +205,16 @@ std::uint64_t run(const fs::path& path, vtr::detail::wire::Codec codec, unsigned
                 writer.flush();
             }
         }
+        writer.flush();
+        for (Timestamp cycle = 0; cycle < 96; ++cycle) {
+            auto time = 2000 + cycle * 3;
+            if constexpr (std::is_same_v<Recording, Stream>)
+                writer.advance_time(time);
+            else
+                writer.set_time(time);
+            const auto value = cycle < 48 ? (8190 + cycle) % 8192 : (cycle * cycle) % 8192;
+            emit(1, time, number(value, 2));
+        }
         writer.close();
         auto capture = writer.stats();
         check(capture.wave_buffer_bytes == 0 && capture.peak_wave_buffer_bytes >= 512 &&

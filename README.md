@@ -92,7 +92,10 @@ developed separately.
 | `vtr-convert-wasm` | Browser conversion host |
 | `vtr-progress` | Conversion progress reporting |
 
-Recordings use VTR 3.5, including interned attribute values, scalar pages, and shared text.
+VTR 4.0 stores consecutive ticks implicitly and encodes periodic signals and
+counters directly. Scalar transaction pages use delta-coded IDs and times,
+with optional prediction and bit packing for payload words. Recordings
+also support interned attribute values and shared text.
 The C++ package is version 6.0;
 activity sidecars have their own VTI 4.0 format. Older trace assets must be
 regenerated. Rust and C++ implementations are independent and tested in both

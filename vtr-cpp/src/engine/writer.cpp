@@ -52,6 +52,7 @@ std::size_t schema_memory(const Types& types, const Generators& generators) {
         for (auto n : {type.name.capacity(), memory_mul(type.fields.capacity(), sizeof(Field)),
                        memory_mul(type.enumerators.capacity(), sizeof(Enumerator)),
                        type.scalar_program.capacity(),
+                       memory_mul(type.checked_fields.capacity(), sizeof(type.checked_fields[0])),
                        memory_mul(attributes.capacity(), sizeof(vtr::detail::wire::Attribute))}) {
             bytes = memory_add(bytes, n);
         }
@@ -168,7 +169,7 @@ struct Writer::Impl {
     std::size_t written_types = first_declared_type;
     RecordId next_id = 1, assigned_id = 0, max_reference = 0;
     std::uint64_t next_block = 1, record_number = 0, transaction_number = 0;
-    std::vector<Owner> owners{1024};
+    std::vector<Owner> owners;
     d::HashMap<RecordId, Owner> overflow;
     d::HashMap<RecordId, Stage> stages;
     d::HashMap<GeneratorId, Clock> clocks;
@@ -266,6 +267,31 @@ struct Writer::Impl {
     std::vector<Bytes> spare_payloads;
     std::size_t spare_payload_bytes = 0;
 
+    template <class Row> void recycle_inline(std::vector<Row>& rows) {
+        const auto budget = std::min(options.payload_pool_bytes.value_or(0), options.block_bytes);
+        if (!budget)
+            return;
+        // One assembly thread owns both batches, so returned buffers need no handoff.
+        // Keep a bounded free list even when a large block contains many tiny payloads.
+        constexpr std::size_t max_buffers = 512;
+        const auto slots =
+            std::min({rows.size(), max_buffers, (budget - spare_payload_bytes) / sizeof(Bytes)});
+        spare_payloads.reserve(slots);
+        const auto storage =
+            memory_add(memory_mul(spare_payloads.capacity(), sizeof(Bytes)), spare_payload_bytes);
+        auto available = budget - std::min(budget, storage);
+        for (auto& row : rows) {
+            if (spare_payloads.size() == spare_payloads.capacity())
+                break;
+            auto bytes = row.payload.capacity();
+            if (!bytes || bytes > available)
+                continue;
+            available -= bytes;
+            spare_payload_bytes += bytes;
+            spare_payloads.push_back(std::move(row.payload));
+        }
+    }
+
     Bytes take_payload() {
         if (spare_payloads.empty() && payload_pool) {
             spare_payload_bytes = payload_pool->take(spare_payloads);
@@ -295,10 +321,10 @@ struct Writer::Impl {
     vtr::detail::wire::Writer native;
 
     Impl(const std::string& path, WriterOptions opts)
-        : options(opts), payload_pool(opts.workers || opts.payload_pool_bytes.value_or(0)
-                                          ? std::make_shared<detail::PayloadPool>(
-                                                opts.payload_pool_bytes.value_or(16 << 20) / 2)
-                                          : nullptr),
+        : options(opts),
+          payload_pool(opts.workers ? std::make_shared<detail::PayloadPool>(
+                                          opts.payload_pool_bytes.value_or(16 << 20) / 2)
+                                    : nullptr),
           native(path, native_options(opts)) {
         native.mark_incomplete();
     }
@@ -362,6 +388,7 @@ struct Writer::Impl {
 
     Owner& owner(RecordId id) {
         alive();
+        require(!owners.empty(), "owner is not active");
         auto& slot = owners[id & (owners.size() - 1)];
         if (id && slot.value.id == id) {
             return slot;
@@ -409,6 +436,18 @@ struct Writer::Impl {
         if (payload) {
             types.validate(generator.payload_type, *payload, native.string_count());
         }
+        if (owners.empty())
+            owners.resize(64);
+        if (owner_count >= owners.size() / 2 && owners.size() < 4096) {
+            const auto old_size = owners.size();
+            owners.resize(old_size * 2);
+            for (size_t i = 0; i < old_size; ++i) {
+                if (owners[i].value.id & old_size) {
+                    owners[i + old_size] = std::move(owners[i]);
+                    owners[i] = {};
+                }
+            }
+        }
         auto id = allocate();
         auto& slot = owners[id & (owners.size() - 1)];
         if (slot.value.id) {
@@ -435,7 +474,7 @@ struct Writer::Impl {
         return id;
     }
 
-    void flush_records() {
+    void flush_records(bool reuse = true) {
         critical([&] {
             if (records.empty()) {
                 return;
@@ -464,8 +503,8 @@ struct Writer::Impl {
                 auto encoded = encode_record_block(record_number, types, generators, records,
                                                    policy(), native.string_count());
                 native.append_section(9, encoded, begin, end, record_number);
-                if (payload_pool)
-                    payload_pool->recycle(records, false);
+                if (reuse)
+                    recycle_inline(records);
             }
             ++counters.record_blocks;
             records.clear();
@@ -474,7 +513,7 @@ struct Writer::Impl {
         });
     }
 
-    void flush_transactions() {
+    void flush_transactions(bool reuse = true) {
         critical([&] {
             if (transactions.empty() && relations.empty()) {
                 return;
@@ -544,8 +583,8 @@ struct Writer::Impl {
                     native.string_count(), numeric_attributes.view(), text.get(),
                     &transaction_columns);
                 native.append_section(5, encoded, begin, end, transaction_number);
-                if (payload_pool)
-                    payload_pool->recycle(transactions, false);
+                if (reuse)
+                    recycle_inline(transactions);
             }
             ++counters.transaction_blocks;
             transactions.clear();
@@ -595,6 +634,10 @@ struct Writer::Impl {
             std::max(counters.peak_transaction_buffer_bytes, transaction_bytes);
         if (payload_pool)
             payload_pool->borrow(transactions);
+        else if (!transactions.capacity()) {
+            const auto estimate = 1 + (options.block_bytes - 1) / bytes;
+            transactions.reserve(std::min<std::size_t>({estimate, options.record_limit, 4096}));
+        }
         transactions.push_back(std::move(transaction));
         numeric_attributes.append(numeric);
         if (transaction_bytes >= options.block_bytes ||
@@ -1264,29 +1307,21 @@ void Writer::close() {
         p.alive();
         require(p.max_reference <= p.counters.max_created_id,
                 "unresolved relation endpoint at normal close");
-        for (const auto& owner : p.owners) {
-            if (owner.value.id) {
-                require(owner.payload_ready, "missing mandatory payload at close");
-            }
-        }
-        for (const auto& [id, owner] : p.overflow) {
-            (void)id;
-            require(owner.payload_ready, "missing mandatory payload at close");
-        }
-        for (const auto& [id, stage] : p.stages) {
-            (void)id;
-            require(stage.payload_ready, "missing mandatory stage payload at close");
-        }
         std::vector<RecordId> ids;
-        for (const auto& owner : p.owners) {
-            if (owner.value.id) {
+        if (p.owner_count) {
+            ids.reserve(p.owner_count);
+            auto pending = [&](const auto& owner) {
+                require(owner.payload_ready, "missing mandatory payload at close");
                 ids.push_back(owner.value.id);
-            }
+            };
+            for (const auto& owner : p.owners)
+                if (owner.value.id)
+                    pending(owner);
+            for (const auto& [id, owner] : p.overflow)
+                pending(owner);
         }
-        for (const auto& [id, owner] : p.overflow) {
-            (void)owner;
-            ids.push_back(id);
-        }
+        for (const auto& [id, stage] : p.stages)
+            require(stage.payload_ready, "missing mandatory stage payload at close");
         std::sort(ids.begin(), ids.end());
         for (auto id : ids) {
             p.end(id, p.native.time(), 4);
@@ -1301,7 +1336,8 @@ void Writer::close() {
             p.stop_clock(gen, p.native.time(), 4);
         }
         p.critical([&] {
-            p.flush();
+            p.flush_records(false);
+            p.flush_transactions(false);
             p.native.close_complete();
         });
         p.closed = true;
@@ -1318,7 +1354,8 @@ void Writer::seal() {
             p.native.abandon();
         } else {
             p.critical([&] {
-                p.flush();
+                p.flush_records(false);
+                p.flush_transactions(false);
                 p.native.close_incomplete();
             });
         }

@@ -205,9 +205,14 @@ pub fn build_from<S: Source>(source: &S, out: impl Write, opts: &BuildOptions) -
     let memory = opts.memory.checked_sub(base).ok_or(Error::invalid(
         "activity signal tables exceed the memory limit",
     ))?;
-    let cost = (0..n)
-        .map(|i| source.cost(i).map(|cost| cost.min(memory)))
-        .collect::<Result<Vec<_>>>()?;
+    let mut cost = Vec::with_capacity(n);
+    for i in 0..n {
+        let estimate = source.cost(i);
+        if let Some(control) = &opts.control {
+            control.check()?;
+        }
+        cost.push(estimate?.min(memory));
+    }
     let mut builder = Builder::new(out, source.identity(), source.signal_count(), t_min)?;
     let threads = opts.worker_threads().clamp(1, n.max(1));
     let workspace = Arc::new(Workspace {

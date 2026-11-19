@@ -13,7 +13,7 @@ from transactions_oracle import tagged_value
 
 def check_value_table(path):
     data = path.read_bytes()
-    assert struct.unpack_from("<HHI", data, 8) == (3, 5, 0)
+    assert struct.unpack_from("<HHI", data, 8) == (4, 0, 0)
     values = []
     chunks = 0
     offset = 32

@@ -804,15 +804,8 @@ impl<'a> TransactionBlockView<'a> {
                 }
                 let mut planes = [&[][..]; 4];
                 for column in 0..6 + words {
-                    let width = cursor.byte()? as usize;
-                    if width > 8 {
-                        return Err(Error::Corrupt("invalid scalar activity width"));
-                    }
-                    let data = cursor.take(
-                        width
-                            .checked_mul(count)
-                            .ok_or(Error::Corrupt("scalar activity size overflow"))?,
-                    )?;
+                    let descriptor = cursor.byte()?;
+                    let data = cursor.take(scalar::plane_length(column, descriptor, count)?)?;
                     if let Some(plane) = planes.get_mut(column) {
                         *plane = data;
                     }
@@ -826,6 +819,7 @@ impl<'a> TransactionBlockView<'a> {
                             value | (u64::from(plane[row]) << (byte * 8))
                         })
                 };
+                let mut begin = 0u64;
                 for row in 0..count {
                     let generator = *self
                         .directory
@@ -835,7 +829,12 @@ impl<'a> TransactionBlockView<'a> {
                                 .map_err(|_| Error::Corrupt("invalid activity generator"))?,
                         )
                         .ok_or(Error::Corrupt("invalid activity generator"))?;
-                    let begin = value(2, row);
+                    let time = value(2, row);
+                    begin = if row == 0 {
+                        time
+                    } else {
+                        begin.wrapping_add(crate::varint::unzigzag(time) as u64)
+                    };
                     let end = begin
                         .checked_add(value(3, row))
                         .ok_or(Error::Corrupt("activity time overflow"))?;

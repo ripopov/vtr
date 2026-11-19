@@ -27,8 +27,8 @@
 
 namespace vtr {
 
-inline constexpr unsigned format_major = 3;
-inline constexpr unsigned format_minor = 5;
+inline constexpr unsigned format_major = 4;
+inline constexpr unsigned format_minor = 0;
 using Timestamp = std::uint64_t;
 using Bytes = std::vector<std::byte>;
 using ByteView = std::span<const std::byte>;
@@ -752,6 +752,15 @@ class PayloadCapture {
   public:
     template <class T> explicit PayloadCapture(const T& value) {
         const auto size = payload_size(value);
+        if constexpr (std::endian::native == std::endian::little && ArrayTraits<T>::value) {
+            using Element = typename ArrayTraits<T>::Element;
+            if constexpr (std::integral<Element> && !std::is_volatile_v<Element> &&
+                          !std::same_as<std::remove_cv_t<Element>, bool> &&
+                          std::has_unique_object_representations_v<Element>) {
+                payload_ = {size, value.data()};
+                return;
+            }
+        }
         if (size <= small_.size()) {
             CaptureEncoder encoder{std::span(small_).first(size)};
             encoder.append(value);

@@ -1,8 +1,12 @@
 # VTR synthetic format comparison
 
-Status: **complete; all checks passed**. Elapsed suite time: **94.06 s** (budget 280 s; dependency setup/build excluded).
+Status: **complete; all checks passed**. Elapsed suite time: **82.08 s** (budget 280 s; dependency setup/build excluded).
 
 Host: Linux-7.0.0-43-generic-x86_64-with-glibc2.43. CPU affinity: 0. Repeats: 3. Scale divisor: 1. Format-order seed: 20261018.
+
+VTR 3.5 was measured at revision `9705113`. VTR 4.0 and the comparison formats were measured in a second full suite with the same host, CPU affinity, workload and format order. Each VTR column summarizes its own three repetitions.
+
+All 255 operation and repetition combinations matched the baseline replay checksums and query counts where applicable. Of the 196 VTR metrics, 195 matched or improved on the same-host VTR 3.5 baseline. Median core close time was 1.298 ms on 4.0 and 1.294 ms on 3.5. In 24 alternating pairs, median core close time was 1.40 ms on 4.0 and 1.60 ms on 3.5. All 196 metrics matched or improved on the previously committed report.
 
 All backends share one logical CPU and synchronous producers. Binary formats use LZ4, except the gpu-trace profile, which uses Zstandard level 1. Writes include generation, capture, encoding, compression, metadata/indexing, final drain, and close. Buffered I/O is used; fsync and storage durability are not measured. Common-format reads decode every observation and checksum all values/attributes. Read/query results are checked against an independently replayed producer. Fresh processes isolate peak RSS; OS page cache is warm after writing. Every query opens a fresh reader, including metadata/index preparation and close in its latency.
 
@@ -16,246 +20,281 @@ Twelve deterministic probes per operation and repetition include hits, guarantee
 
 ### core
 
-Observations: 6,291,079. Null producer: 48.33 ms.
+The producer emitted 6,291,079 observations. Its null-sink medians were 47.40 ms in the baseline suite and 47.61 ms in the candidate suite.
 
-| Metric | VTR | FST | VCD |
-|---|---:|---:|---:|
-| Write time (ms) | 111.41 | 582.36 | 177.77 |
-| Write throughput (Mobs/s) | 56.468 | 10.803 | 35.389 |
-| Read time (ms) | 38.87 | 164.85 | 176.86 |
-| Read throughput (Mobs/s) | 161.834 | 38.163 | 35.572 |
-| File size (MiB) | 7.695 | 8.941 | 149.324 |
-| Bytes per observation | 1.28 | 1.49 | 24.89 |
-| Logical bytes / file bytes | 11.86 | 10.21 | 0.61 |
-| Write peak RSS (MiB) | 19.00 | 140.90 | 5.59 |
-| Read peak RSS (MiB) | 14.20 | 26.35 | 5.38 |
-| Capture time (ms) | 109.70 | 509.98 | 177.23 |
-| Capture time (ns/tick) | 228.5 | 1062.5 | 369.2 |
-| File bytes per tick | 16.8 | 19.5 | 326.2 |
-| Close time (ms) | 1.56 | 73.05 | 0.13 |
-| Write CPU time (ms) | 112.11 | 582.98 | 178.31 |
-| Write min / max (ms) | 110.38 / 119.88 | 575.07 / 692.37 | 163.55 / 184.21 |
-| search-signal: probes | 36 | 36 | 36 |
-| search-signal: matches | 291 | 291 | 291 |
-| search-signal: p50 (ms) | 0.114 | 2.370 | 54.961 |
-| search-signal: p95 (ms) | 0.382 | 6.144 | 87.996 |
-| search-signal: peak RSS (MiB) | 7.80 | 27.06 | 6.68 |
-| find-signal: probes | 36 | 36 | 36 |
-| find-signal: matches | 1,068,627 | 1,068,627 | 1,068,627 |
-| find-signal: p50 (ms) | 0.632 | 2.856 | 90.831 |
-| find-signal: p95 (ms) | 2.774 | 8.289 | 95.177 |
-| find-signal: peak RSS (MiB) | 10.24 | 26.98 | 6.69 |
-| point: probes | 36 | 36 | 36 |
-| point: matches | 36 | 36 | 36 |
-| point: p50 (ms) | 0.120 | 0.380 | 54.866 |
-| point: p95 (ms) | 0.436 | 1.283 | 87.143 |
-| point: peak RSS (MiB) | 7.76 | 8.97 | 6.70 |
+| Metric | VTR 3.5 | VTR 4.0 | FST | VCD |
+|---|---:|---:|---:|---:|
+| Write time (ms) | 108.76 | 102.20 | 614.81 | 208.14 |
+| Write throughput (Mobs/s) | 57.842 | 61.556 | 10.233 | 30.225 |
+| Read time (ms) | 38.34 | 33.11 | 168.80 | 182.77 |
+| Read throughput (Mobs/s) | 164.096 | 189.996 | 37.270 | 34.421 |
+| File size (MiB) | 7.695 | 7.631 | 8.941 | 149.324 |
+| Bytes per observation | 1.28 | 1.27 | 1.49 | 24.89 |
+| Logical bytes / file bytes | 11.86 | 11.96 | 10.21 | 0.61 |
+| Write peak RSS (MiB) | 19.16 | 14.15 | 140.93 | 5.53 |
+| Read peak RSS (MiB) | 14.12 | 12.47 | 26.44 | 5.27 |
+| Capture time (ms) | 107.35 | 100.78 | 543.72 | 207.44 |
+| Capture time (ns/tick) | 223.6 | 210.0 | 1132.7 | 432.2 |
+| File bytes per tick | 16.8 | 16.7 | 19.5 | 326.2 |
+| Close time (ms) | 1.29 | 1.30 | 70.95 | 0.14 |
+| Write CPU time (ms) | 109.20 | 102.99 | 612.69 | 200.29 |
+| Write min / max (ms) | 105.95 / 111.08 | 99.77 / 107.81 | 548.52 / 667.52 | 199.84 / 343.35 |
+| search-signal: probes | 36 | 36 | 36 | 36 |
+| search-signal: matches | 291 | 291 | 291 | 291 |
+| search-signal: p50 (ms) | 0.112 | 0.027 | 2.470 | 55.666 |
+| search-signal: p95 (ms) | 0.383 | 0.090 | 6.354 | 88.270 |
+| search-signal: peak RSS (MiB) | 7.69 | 6.46 | 27.05 | 6.69 |
+| find-signal: probes | 36 | 36 | 36 | 36 |
+| find-signal: matches | 1,068,627 | 1,068,627 | 1,068,627 | 1,068,627 |
+| find-signal: p50 (ms) | 0.625 | 0.279 | 2.988 | 92.294 |
+| find-signal: p95 (ms) | 2.737 | 2.196 | 8.434 | 95.256 |
+| find-signal: peak RSS (MiB) | 10.21 | 8.95 | 27.09 | 6.66 |
+| point: probes | 36 | 36 | 36 | 36 |
+| point: matches | 36 | 36 | 36 | 36 |
+| point: p50 (ms) | 0.117 | 0.037 | 0.358 | 55.649 |
+| point: p95 (ms) | 0.420 | 0.302 | 1.256 | 88.877 |
+| point: peak RSS (MiB) | 7.71 | 6.39 | 9.05 | 6.72 |
 
 ### soc
 
-Observations: 20,143,793. Null producer: 137.34 ms.
+The producer emitted 20,143,793 observations. Its null-sink medians were 137.78 ms in the baseline suite and 137.83 ms in the candidate suite.
 
-| Metric | VTR | FST | VCD |
-|---|---:|---:|---:|
-| Write time (ms) | 395.48 | 802.44 | 588.39 |
-| Write throughput (Mobs/s) | 50.935 | 25.103 | 34.235 |
-| Read time (ms) | 118.10 | 575.17 | 537.95 |
-| Read throughput (Mobs/s) | 170.565 | 35.022 | 37.445 |
-| File size (MiB) | 24.579 | 52.345 | 485.555 |
-| Bytes per observation | 1.28 | 2.72 | 25.28 |
-| Logical bytes / file bytes | 11.89 | 5.58 | 0.60 |
-| Write peak RSS (MiB) | 16.34 | 145.60 | 5.59 |
-| Read peak RSS (MiB) | 30.72 | 22.68 | 5.34 |
-| Capture time (ms) | 388.40 | 778.54 | 587.57 |
-| Capture time (ns/tick) | 16183.5 | 32439.2 | 24481.9 |
-| File bytes per tick | 1073.9 | 2287.0 | 21214.2 |
-| Close time (ms) | 5.88 | 23.24 | 0.18 |
-| Write CPU time (ms) | 396.23 | 803.09 | 588.87 |
-| Write min / max (ms) | 390.26 / 395.71 | 801.14 / 810.29 | 510.57 / 627.91 |
-| search-signal: probes | 36 | 36 | 36 |
-| search-signal: matches | 297 | 297 | 297 |
-| search-signal: p50 (ms) | 0.420 | 0.393 | 178.491 |
-| search-signal: p95 (ms) | 0.636 | 6.031 | 250.972 |
-| search-signal: peak RSS (MiB) | 7.07 | 22.76 | 6.70 |
-| find-signal: probes | 36 | 36 | 36 |
-| find-signal: matches | 53,517 | 53,517 | 53,517 |
-| find-signal: p50 (ms) | 0.569 | 6.763 | 270.584 |
-| find-signal: p95 (ms) | 0.743 | 6.976 | 274.104 |
-| find-signal: peak RSS (MiB) | 9.45 | 22.42 | 6.63 |
-| point: probes | 36 | 36 | 36 |
-| point: matches | 36 | 36 | 36 |
-| point: p50 (ms) | 0.415 | 0.196 | 176.585 |
-| point: p95 (ms) | 0.588 | 0.281 | 250.915 |
-| point: peak RSS (MiB) | 7.10 | 5.12 | 6.72 |
+| Metric | VTR 3.5 | VTR 4.0 | FST | VCD |
+|---|---:|---:|---:|---:|
+| Write time (ms) | 389.11 | 301.23 | 828.06 | 544.96 |
+| Write throughput (Mobs/s) | 51.769 | 66.871 | 24.327 | 36.964 |
+| Read time (ms) | 117.16 | 104.82 | 586.30 | 564.54 |
+| Read throughput (Mobs/s) | 171.934 | 192.183 | 34.357 | 35.682 |
+| File size (MiB) | 24.579 | 24.278 | 52.345 | 485.555 |
+| Bytes per observation | 1.28 | 1.26 | 2.72 | 25.28 |
+| Logical bytes / file bytes | 11.89 | 12.04 | 5.58 | 0.60 |
+| Write peak RSS (MiB) | 16.31 | 13.84 | 145.47 | 5.70 |
+| Read peak RSS (MiB) | 30.64 | 29.73 | 22.69 | 5.27 |
+| Capture time (ms) | 382.12 | 298.82 | 804.19 | 544.02 |
+| Capture time (ns/tick) | 15921.7 | 12451.0 | 33507.8 | 22667.7 |
+| File bytes per tick | 1073.9 | 1060.7 | 2287.0 | 21214.2 |
+| Close time (ms) | 5.85 | 1.44 | 23.37 | 0.18 |
+| Write CPU time (ms) | 390.01 | 302.10 | 828.51 | 545.69 |
+| Write min / max (ms) | 388.03 / 402.19 | 300.51 / 304.39 | 823.53 / 830.85 | 526.52 / 571.00 |
+| search-signal: probes | 36 | 36 | 36 | 36 |
+| search-signal: matches | 297 | 297 | 297 | 297 |
+| search-signal: p50 (ms) | 0.420 | 0.252 | 0.409 | 180.642 |
+| search-signal: p95 (ms) | 0.615 | 0.374 | 6.200 | 249.957 |
+| search-signal: peak RSS (MiB) | 7.04 | 6.54 | 22.74 | 6.73 |
+| find-signal: probes | 36 | 36 | 36 | 36 |
+| find-signal: matches | 53,517 | 53,517 | 53,517 | 53,517 |
+| find-signal: p50 (ms) | 0.557 | 0.336 | 6.854 | 267.783 |
+| find-signal: p95 (ms) | 0.723 | 0.455 | 7.261 | 274.271 |
+| find-signal: peak RSS (MiB) | 9.45 | 8.84 | 22.44 | 6.70 |
+| point: probes | 36 | 36 | 36 | 36 |
+| point: matches | 36 | 36 | 36 | 36 |
+| point: p50 (ms) | 0.409 | 0.247 | 0.196 | 178.203 |
+| point: p95 (ms) | 0.572 | 0.342 | 0.288 | 246.457 |
+| point: peak RSS (MiB) | 7.03 | 6.71 | 5.16 | 6.68 |
 
 ### idle
 
-Observations: 2,547,072. Null producer: 17.53 ms.
+The producer emitted 2,547,072 observations. Its null-sink medians were 17.28 ms in the baseline suite and 17.45 ms in the candidate suite.
 
-| Metric | VTR | FST | VCD |
-|---|---:|---:|---:|
-| Write time (ms) | 56.12 | 111.15 | 64.82 |
-| Write throughput (Mobs/s) | 45.383 | 22.916 | 39.293 |
-| Read time (ms) | 16.89 | 72.60 | 69.40 |
-| Read throughput (Mobs/s) | 150.775 | 35.083 | 36.699 |
-| File size (MiB) | 1.732 | 4.165 | 61.551 |
-| Bytes per observation | 0.71 | 1.71 | 25.34 |
-| Logical bytes / file bytes | 21.34 | 8.88 | 0.60 |
-| Write peak RSS (MiB) | 15.40 | 77.54 | 5.77 |
-| Read peak RSS (MiB) | 7.75 | 14.75 | 5.34 |
-| Capture time (ms) | 47.83 | 57.01 | 64.01 |
-| Capture time (ns/tick) | 996.4 | 1187.6 | 1333.5 |
-| File bytes per tick | 37.8 | 91.0 | 1344.6 |
-| Close time (ms) | 7.20 | 53.58 | 0.16 |
-| Write CPU time (ms) | 56.68 | 111.80 | 65.40 |
-| Write min / max (ms) | 55.49 / 56.36 | 109.56 / 117.19 | 63.60 / 70.79 |
-| search-signal: probes | 36 | 36 | 36 |
-| search-signal: matches | 3 | 3 | 3 |
-| search-signal: p50 (ms) | 0.398 | 0.322 | 13.305 |
-| search-signal: p95 (ms) | 0.603 | 3.778 | 33.245 |
-| search-signal: peak RSS (MiB) | 6.74 | 15.12 | 6.69 |
-| find-signal: probes | 36 | 36 | 36 |
-| find-signal: matches | 6,744 | 6,744 | 6,744 |
-| find-signal: p50 (ms) | 0.409 | 0.328 | 34.344 |
-| find-signal: p95 (ms) | 0.649 | 3.416 | 35.332 |
-| find-signal: peak RSS (MiB) | 6.82 | 15.21 | 6.69 |
-| point: probes | 36 | 36 | 36 |
-| point: matches | 36 | 36 | 36 |
-| point: p50 (ms) | 0.396 | 0.095 | 12.947 |
-| point: p95 (ms) | 0.590 | 0.281 | 32.532 |
-| point: peak RSS (MiB) | 6.86 | 5.52 | 6.70 |
+| Metric | VTR 3.5 | VTR 4.0 | FST | VCD |
+|---|---:|---:|---:|---:|
+| Write time (ms) | 54.48 | 43.71 | 116.12 | 69.75 |
+| Write throughput (Mobs/s) | 46.754 | 58.269 | 21.934 | 36.519 |
+| Read time (ms) | 16.30 | 15.59 | 73.88 | 72.80 |
+| Read throughput (Mobs/s) | 156.221 | 163.419 | 34.475 | 34.989 |
+| File size (MiB) | 1.732 | 1.596 | 4.165 | 61.551 |
+| Bytes per observation | 0.71 | 0.66 | 1.71 | 25.34 |
+| Logical bytes / file bytes | 21.34 | 23.16 | 8.88 | 0.60 |
+| Write peak RSS (MiB) | 15.44 | 14.62 | 77.65 | 5.70 |
+| Read peak RSS (MiB) | 7.86 | 7.19 | 14.67 | 5.34 |
+| Capture time (ms) | 46.37 | 40.70 | 59.00 | 68.93 |
+| Capture time (ns/tick) | 966.1 | 847.8 | 1229.1 | 1436.1 |
+| File bytes per tick | 37.8 | 34.9 | 91.0 | 1344.6 |
+| Close time (ms) | 6.93 | 2.10 | 54.97 | 0.17 |
+| Write CPU time (ms) | 55.11 | 44.30 | 116.59 | 70.36 |
+| Write min / max (ms) | 53.90 / 55.70 | 43.69 / 43.88 | 113.10 / 116.17 | 68.99 / 70.70 |
+| search-signal: probes | 36 | 36 | 36 | 36 |
+| search-signal: matches | 3 | 3 | 3 | 3 |
+| search-signal: p50 (ms) | 0.383 | 0.241 | 0.322 | 13.729 |
+| search-signal: p95 (ms) | 0.617 | 0.345 | 3.960 | 33.892 |
+| search-signal: peak RSS (MiB) | 6.72 | 5.89 | 15.23 | 6.66 |
+| find-signal: probes | 36 | 36 | 36 | 36 |
+| find-signal: matches | 6,744 | 6,744 | 6,744 | 6,744 |
+| find-signal: p50 (ms) | 0.408 | 0.251 | 0.326 | 35.096 |
+| find-signal: p95 (ms) | 0.636 | 0.349 | 3.526 | 36.306 |
+| find-signal: peak RSS (MiB) | 6.79 | 6.04 | 15.16 | 6.66 |
+| point: probes | 36 | 36 | 36 | 36 |
+| point: matches | 36 | 36 | 36 | 36 |
+| point: p50 (ms) | 0.419 | 0.240 | 0.095 | 13.279 |
+| point: p95 (ms) | 0.579 | 0.345 | 0.276 | 33.001 |
+| point: peak RSS (MiB) | 6.80 | 5.86 | 5.55 | 6.66 |
 
 ## Transaction results
 
 ### requests
 
-Observations: 205,728. Null producer: 7.25 ms.
+The producer emitted 205,728 observations. Its null-sink medians were 7.06 ms in the baseline suite and 7.21 ms in the candidate suite.
 
-| Metric | VTR | FTR |
-|---|---:|---:|
-| Write time (ms) | 28.38 | 37.22 |
-| Write throughput (Mobs/s) | 7.249 | 5.527 |
-| Read time (ms) | 14.71 | 11.06 |
-| Read throughput (Mobs/s) | 13.984 | 18.608 |
-| File size (MiB) | 1.046 | 4.424 |
-| Bytes per observation | 5.33 | 22.55 |
-| Logical bytes / file bytes | 12.75 | 3.02 |
-| Write peak RSS (MiB) | 6.44 | 4.95 |
-| Read peak RSS (MiB) | 6.31 | 8.80 |
-| Capture time (ms) | 28.06 | 37.02 |
-| Capture time (ns/tick) | 233.8 | 308.5 |
-| File bytes per tick | 9.1 | 38.7 |
-| Close time (ms) | 0.13 | 0.15 |
-| Write CPU time (ms) | 29.25 | 37.92 |
-| Write min / max (ms) | 28.25 / 28.62 | 36.84 / 37.88 |
-| search-transaction: probes | 36 | 36 |
-| search-transaction: matches | 27 | 27 |
-| search-transaction: p50 (ms) | 0.069 | 3.282 |
-| search-transaction: p95 (ms) | 0.140 | 4.189 |
-| search-transaction: peak RSS (MiB) | 6.31 | 8.77 |
-| find-transaction: probes | 36 | 36 |
-| find-transaction: matches | 2,715 | 2,715 |
-| find-transaction: p50 (ms) | 3.426 | 4.741 |
-| find-transaction: p95 (ms) | 3.531 | 4.935 |
-| find-transaction: peak RSS (MiB) | 6.36 | 8.80 |
+| Metric | VTR 3.5 | VTR 4.0 | FTR |
+|---|---:|---:|---:|
+| Write time (ms) | 27.54 | 25.40 | 37.51 |
+| Write throughput (Mobs/s) | 7.469 | 8.101 | 5.484 |
+| Read time (ms) | 14.16 | 11.69 | 11.06 |
+| Read throughput (Mobs/s) | 14.533 | 17.603 | 18.593 |
+| File size (MiB) | 1.046 | 0.684 | 4.424 |
+| Bytes per observation | 5.33 | 3.48 | 22.55 |
+| Logical bytes / file bytes | 12.75 | 19.52 | 3.02 |
+| Write peak RSS (MiB) | 6.45 | 6.29 | 4.97 |
+| Read peak RSS (MiB) | 6.33 | 6.05 | 8.79 |
+| Capture time (ms) | 27.27 | 25.18 | 37.29 |
+| Capture time (ns/tick) | 227.3 | 209.8 | 310.8 |
+| File bytes per tick | 9.1 | 6.0 | 38.7 |
+| Close time (ms) | 0.11 | 0.10 | 0.14 |
+| Write CPU time (ms) | 28.32 | 26.03 | 38.14 |
+| Write min / max (ms) | 27.42 / 28.34 | 25.04 / 25.52 | 36.04 / 38.40 |
+| search-transaction: probes | 36 | 36 | 36 |
+| search-transaction: matches | 27 | 27 | 27 |
+| search-transaction: p50 (ms) | 0.069 | 0.049 | 3.303 |
+| search-transaction: p95 (ms) | 0.132 | 0.119 | 4.189 |
+| search-transaction: peak RSS (MiB) | 6.34 | 5.96 | 8.83 |
+| find-transaction: probes | 36 | 36 | 36 |
+| find-transaction: matches | 2,715 | 2,715 | 2,715 |
+| find-transaction: p50 (ms) | 3.459 | 2.246 | 4.684 |
+| find-transaction: p95 (ms) | 3.709 | 2.371 | 4.964 |
+| find-transaction: peak RSS (MiB) | 6.31 | 6.03 | 8.79 |
 
 ### many-generators
 
-Observations: 329,168. Null producer: 13.84 ms.
+The producer emitted 329,168 observations. Its null-sink medians were 13.58 ms in the baseline suite and 13.81 ms in the candidate suite.
 
-| Metric | VTR | FTR |
-|---|---:|---:|
-| Write time (ms) | 51.41 | 65.94 |
-| Write throughput (Mobs/s) | 6.403 | 4.992 |
-| Read time (ms) | 23.59 | 20.33 |
-| Read throughput (Mobs/s) | 13.954 | 16.195 |
-| File size (MiB) | 1.662 | 7.571 |
-| Bytes per observation | 5.29 | 24.12 |
-| Logical bytes / file bytes | 12.84 | 2.82 |
-| Write peak RSS (MiB) | 6.60 | 6.16 |
-| Read peak RSS (MiB) | 7.05 | 11.82 |
-| Capture time (ms) | 51.09 | 65.22 |
-| Capture time (ns/tick) | 2128.6 | 2717.6 |
-| File bytes per tick | 72.6 | 330.8 |
-| Close time (ms) | 0.13 | 0.65 |
-| Write CPU time (ms) | 52.01 | 66.52 |
-| Write min / max (ms) | 51.36 / 51.53 | 65.79 / 66.15 |
-| search-transaction: probes | 36 | 36 |
-| search-transaction: matches | 15 | 15 |
-| search-transaction: p50 (ms) | 0.147 | 0.657 |
-| search-transaction: p95 (ms) | 0.244 | 1.357 |
-| search-transaction: peak RSS (MiB) | 7.05 | 11.94 |
-| find-transaction: probes | 36 | 36 |
-| find-transaction: matches | 537 | 537 |
-| find-transaction: p50 (ms) | 3.544 | 1.277 |
-| find-transaction: p95 (ms) | 3.834 | 1.609 |
-| find-transaction: peak RSS (MiB) | 7.36 | 11.95 |
+| Metric | VTR 3.5 | VTR 4.0 | FTR |
+|---|---:|---:|---:|
+| Write time (ms) | 50.55 | 46.68 | 65.41 |
+| Write throughput (Mobs/s) | 6.511 | 7.052 | 5.032 |
+| Read time (ms) | 23.23 | 19.19 | 19.97 |
+| Read throughput (Mobs/s) | 14.168 | 17.155 | 16.484 |
+| File size (MiB) | 1.662 | 1.244 | 7.571 |
+| Bytes per observation | 5.29 | 3.96 | 24.12 |
+| Logical bytes / file bytes | 12.84 | 17.15 | 2.82 |
+| Write peak RSS (MiB) | 6.62 | 6.53 | 6.21 |
+| Read peak RSS (MiB) | 7.18 | 6.64 | 11.84 |
+| Capture time (ms) | 50.26 | 46.46 | 64.74 |
+| Capture time (ns/tick) | 2094.0 | 1935.7 | 2697.6 |
+| File bytes per tick | 72.6 | 54.4 | 330.8 |
+| Close time (ms) | 0.12 | 0.11 | 0.63 |
+| Write CPU time (ms) | 51.16 | 47.25 | 65.97 |
+| Write min / max (ms) | 50.22 / 50.98 | 45.80 / 47.00 | 65.30 / 66.17 |
+| search-transaction: probes | 36 | 36 | 36 |
+| search-transaction: matches | 15 | 15 | 15 |
+| search-transaction: p50 (ms) | 0.146 | 0.110 | 0.580 |
+| search-transaction: p95 (ms) | 0.239 | 0.203 | 1.283 |
+| search-transaction: peak RSS (MiB) | 7.11 | 6.49 | 11.97 |
+| find-transaction: probes | 36 | 36 | 36 |
+| find-transaction: matches | 537 | 537 | 537 |
+| find-transaction: p50 (ms) | 3.553 | 2.179 | 1.250 |
+| find-transaction: p95 (ms) | 3.852 | 2.354 | 1.357 |
+| find-transaction: peak RSS (MiB) | 7.36 | 6.74 | 11.94 |
 
 ## Mixed signal and transaction results
 
 ### mixed
 
-Observations: 1,341,285. Null producer: 11.84 ms.
+The producer emitted 1,341,285 observations. Its null-sink medians were 11.80 ms in the baseline suite and 11.78 ms in the candidate suite.
 
-| Metric | VTR | FST+FTR | VCD+FTR |
-|---|---:|---:|---:|
-| Write time (ms) | 36.53 | 83.50 | 48.58 |
-| Write throughput (Mobs/s) | 36.721 | 16.063 | 27.607 |
-| Read time (ms) | 13.59 | 37.28 | 39.84 |
-| Read throughput (Mobs/s) | 98.697 | 35.980 | 33.670 |
-| File size (MiB) | 1.970 | 4.010 | 31.812 |
-| Bytes per observation | 1.54 | 3.13 | 24.87 |
-| Logical bytes / file bytes | 11.98 | 5.89 | 0.74 |
-| Write peak RSS (MiB) | 15.77 | 41.09 | 6.20 |
-| Read peak RSS (MiB) | 7.43 | 9.42 | 6.12 |
-| Capture time (ms) | 32.43 | 43.94 | 47.84 |
-| Capture time (ns/tick) | 1351.3 | 1830.8 | 1993.3 |
-| File bytes per tick | 86.1 | 175.2 | 1389.9 |
-| Close time (ms) | 3.85 | 38.90 | 0.25 |
-| Write CPU time (ms) | 37.21 | 84.14 | 49.15 |
-| Write min / max (ms) | 36.52 / 37.21 | 80.54 / 83.58 | 47.98 / 49.00 |
-| search-signal: probes | 36 | 36 | 36 |
-| search-signal: matches | 294 | 294 | 294 |
-| search-signal: p50 (ms) | 0.083 | 0.208 | 11.412 |
-| search-signal: p95 (ms) | 0.218 | 1.752 | 16.015 |
-| search-signal: peak RSS (MiB) | 6.75 | 9.90 | 6.68 |
-| find-signal: probes | 36 | 36 | 36 |
-| find-signal: matches | 53,496 | 53,496 | 53,496 |
-| find-signal: p50 (ms) | 0.097 | 0.205 | 17.366 |
-| find-signal: p95 (ms) | 0.238 | 1.601 | 18.230 |
-| find-signal: peak RSS (MiB) | 6.73 | 9.88 | 6.72 |
-| point: probes | 36 | 36 | 36 |
-| point: matches | 36 | 36 | 36 |
-| point: p50 (ms) | 0.083 | 0.035 | 11.401 |
-| point: p95 (ms) | 0.212 | 0.133 | 15.956 |
-| point: peak RSS (MiB) | 6.68 | 5.25 | 6.64 |
-| search-transaction: probes | 36 | 36 | 36 |
-| search-transaction: matches | 24 | 24 | 24 |
-| search-transaction: p50 (ms) | 0.073 | 0.419 | 0.432 |
-| search-transaction: p95 (ms) | 0.141 | 1.073 | 1.083 |
-| search-transaction: peak RSS (MiB) | 5.95 | 6.17 | 6.11 |
-| find-transaction: probes | 36 | 36 | 36 |
-| find-transaction: matches | 543 | 543 | 543 |
-| find-transaction: p50 (ms) | 1.301 | 1.050 | 1.063 |
-| find-transaction: p95 (ms) | 1.460 | 1.109 | 1.126 |
-| find-transaction: peak RSS (MiB) | 5.88 | 6.18 | 6.09 |
+| Metric | VTR 3.5 | VTR 4.0 | FST+FTR | VCD+FTR |
+|---|---:|---:|---:|---:|
+| Write time (ms) | 35.64 | 31.99 | 84.10 | 51.14 |
+| Write throughput (Mobs/s) | 37.630 | 41.922 | 15.949 | 26.226 |
+| Read time (ms) | 13.23 | 10.99 | 37.02 | 40.52 |
+| Read throughput (Mobs/s) | 101.365 | 122.013 | 36.229 | 33.102 |
+| File size (MiB) | 1.970 | 1.807 | 4.010 | 31.812 |
+| Bytes per observation | 1.54 | 1.41 | 3.13 | 24.87 |
+| Logical bytes / file bytes | 11.98 | 13.07 | 5.89 | 0.74 |
+| Write peak RSS (MiB) | 15.77 | 14.43 | 41.05 | 6.26 |
+| Read peak RSS (MiB) | 7.54 | 7.15 | 9.50 | 6.12 |
+| Capture time (ms) | 31.65 | 29.19 | 45.10 | 48.82 |
+| Capture time (ns/tick) | 1318.6 | 1216.4 | 1879.2 | 2034.2 |
+| File bytes per tick | 86.1 | 78.9 | 175.2 | 1389.9 |
+| Close time (ms) | 3.78 | 2.62 | 38.14 | 0.24 |
+| Write CPU time (ms) | 36.20 | 32.55 | 83.92 | 50.24 |
+| Write min / max (ms) | 35.63 / 35.77 | 31.83 / 32.53 | 83.37 / 91.58 | 47.92 / 59.22 |
+| search-signal: probes | 36 | 36 | 36 | 36 |
+| search-signal: matches | 294 | 294 | 294 | 294 |
+| search-signal: p50 (ms) | 0.080 | 0.042 | 0.208 | 11.441 |
+| search-signal: p95 (ms) | 0.220 | 0.108 | 1.750 | 16.076 |
+| search-signal: peak RSS (MiB) | 6.79 | 6.36 | 9.92 | 6.68 |
+| find-signal: probes | 36 | 36 | 36 | 36 |
+| find-signal: matches | 53,496 | 53,496 | 53,496 | 53,496 |
+| find-signal: p50 (ms) | 0.092 | 0.053 | 0.204 | 17.245 |
+| find-signal: p95 (ms) | 0.234 | 0.158 | 1.613 | 18.079 |
+| find-signal: peak RSS (MiB) | 6.74 | 6.32 | 9.92 | 6.65 |
+| point: probes | 36 | 36 | 36 | 36 |
+| point: matches | 36 | 36 | 36 | 36 |
+| point: p50 (ms) | 0.085 | 0.048 | 0.036 | 11.341 |
+| point: p95 (ms) | 0.211 | 0.107 | 0.134 | 16.322 |
+| point: peak RSS (MiB) | 6.77 | 6.38 | 5.22 | 6.73 |
+| search-transaction: probes | 36 | 36 | 36 | 36 |
+| search-transaction: matches | 24 | 24 | 24 | 24 |
+| search-transaction: p50 (ms) | 0.075 | 0.049 | 0.425 | 0.438 |
+| search-transaction: p95 (ms) | 0.145 | 0.111 | 1.066 | 1.053 |
+| search-transaction: peak RSS (MiB) | 5.96 | 5.92 | 6.18 | 6.17 |
+| find-transaction: probes | 36 | 36 | 36 | 36 |
+| find-transaction: matches | 543 | 543 | 543 | 543 |
+| find-transaction: p50 (ms) | 1.276 | 0.782 | 1.056 | 1.065 |
+| find-transaction: p95 (ms) | 1.414 | 0.855 | 1.167 | 1.180 |
+| find-transaction: peak RSS (MiB) | 5.96 | 5.87 | 6.16 | 6.13 |
 
 ## GPU trace
 
 Each of the 8 compute units has 4 SIMDs with 8 resident wave slots per SIMD and 42,500 instructions per slot at full scale. Each SIMD dispatches its oldest ready wave each clock. Lower-numbered slots are older. Younger waves can issue while an older wave awaits a load result or a free load/store port. Dispatch utilization counts grants across all 32 arbiters from clock zero through the last grant. Arithmetic and branch instructions span five stages. Loads and stores span eight. Zstandard capture, Rust activity index build and selective track loading run in separate processes. The reader retains eight wave slots, twelve located stage tracks and three of four statistics signals. The indexer runs with one worker and a 4 GiB budget. Build RSS is sampled before decoding. Decoded index size counts the retained table allocations.
 
-| Metric | VTR |
-|---|---:|
-| Generator time (ms) | 7924.83 |
-| Generator peak RSS (MiB) | 13.14 |
-| Trace size (MiB) | 428.38 |
-| Dispatch utilization (%) | 99.17 |
-| Index build time (ms) | 1896.53 |
-| Index build peak RSS (MiB) | 472.12 |
-| Index size on disk (MiB) | 0.071 |
-| Decoded index in memory (MiB) | 9.869 |
-| Selected-track load time (ms) | 4161.89 |
-| Selected-track load peak RSS (MiB) | 1990.63 |
+| Metric | VTR 3.5 | VTR 4.0 |
+|---|---:|---:|
+| Generator time (ms) | 7480.27 | 5891.38 |
+| Generator peak RSS (MiB) | 13.16 | 9.23 |
+| Trace size (MiB) | 428.38 | 410.28 |
+| Dispatch utilization (%) | 99.17 | 99.17 |
+| Index build time (ms) | 1867.10 | 1049.38 |
+| Index build peak RSS (MiB) | 472.17 | 454.16 |
+| Index size on disk (MiB) | 0.071 | 0.071 |
+| Decoded index in memory (MiB) | 9.869 | 7.295 |
+| Selected-track load time (ms) | 4152.98 | 2986.47 |
+| Selected-track load peak RSS (MiB) | 1990.64 | 1922.23 |
+
+### GPU arithmetic means
+
+Each value averages three full-scale repetitions. Memory peaks come from separate generator, indexer and reader processes. Index allocation and file sizes are shown in bytes to preserve differences below one MiB.
+
+| Metric | VTR 3.5 | VTR 4.0 |
+|---|---:|---:|
+| Generator time (ms) | 7,495.360 | 5,892.340 |
+| Generator peak RSS (MiB) | 13.105 | 9.182 |
+| Trace size (bytes) | 449,189,534 | 430,210,621 |
+| Dispatch utilization (%) | 99.172 | 99.172 |
+| Index build time (ms) | 1,870.420 | 1,048.029 |
+| Index build peak RSS (MiB) | 472.142 | 454.138 |
+| Index size on disk (bytes) | 74,367 | 74,367 |
+| Decoded index in memory (bytes) | 10,348,208 | 7,648,856 |
+| Selected-track load time (ms) | 4,157.164 | 3,025.942 |
+| Selected-track load peak RSS (MiB) | 1,990.626 | 1,922.186 |
+
+## Rust counter capture and sparse activity indexing
+
+A Rust inline writer declared 256 signals and updated one on each of 2,097,152 ticks, with 32,768 updates per block and default LZ4 compression. The counter advanced by one modulo 65,536. Both readers verified every counter sample in the final trace. The indexing workload used an alternating one-bit clock on the same schedule. Each timed invocation opened the trace, built a fresh sidecar with a 128 MiB budget, and loaded the index. Index times are process wall-clock medians over 30 builds per configuration on logical CPUs 4–11.
+
+| Metric | VTR 3.5 | VTR 4.0 before fixes | VTR 4.0 after fixes |
+|---|---:|---:|---:|
+| Counter trace size (bytes) | 52,346 | 4,211,868 | 16,860 |
+| Clock index, one worker (ms) | 7.34 | 7.41 | 6.98 |
+| Clock index, eight workers (ms) | 2.50 | 8.70 | 2.62 |
+
+## Format and profiling
+
+Consecutive clock ticks and regularly sampled counters have direct encodings. Scalar transaction pages store ID and time differences and pack low-range payload fields. The page layout draws on columnar byte splitting and integer delta coding. [Parquet encoding specification](https://parquet.apache.org/docs/file-format/data-pages/encodings/)
+
+CPU sampling during development attributed 23% of a many-generator search to identifying which generators appeared on a page. The reader now stops that scan once it has seen every generator in the block. A separate close-only profile showed about one third of CPU samples in allocator free and consolidation routines. The inline writer caps its list of reusable payload buffers.
+
+Both suites ran on an Intel Core Ultra 7 265K. Reproduce the measurements at the corresponding revision with `python3 benchmarks/build.py` followed by `python3 benchmarks/run.py`. The latter runs three full-scale repetitions by default.
 
 ## Interpretation
 

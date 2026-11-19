@@ -2,6 +2,7 @@
 #include "format.h"
 #include <atomic>
 #include <fcntl.h>
+#include <numeric>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -10,11 +11,16 @@ namespace vtr::detail::wire {
 using namespace detail;
 
 namespace {
+struct DirectoryTail {
+    std::array<std::uint8_t, 4096> bytes;
+    std::uint64_t offset = UINT64_MAX;
+};
+
 struct Mapping {
     const std::uint8_t* address = nullptr;
     std::size_t size = 0;
 
-    explicit Mapping(const std::string& path) {
+    Mapping(const std::string& path, DirectoryTail& tail) {
         int fd = ::open(path.c_str(), O_RDONLY);
         require(fd >= 0, "cannot open VTR file", ErrorCode::io);
 
@@ -25,6 +31,14 @@ struct Mapping {
             throw Error(ErrorCode::corrupt_data, "invalid VTR file size");
         }
         size = static_cast<std::size_t>(st.st_size);
+        // A small directory can be read independently of the last data block.
+        // Faulting the trailer through the mapping can bring unrelated payload pages into RSS.
+        if (size > tail.bytes.size()) {
+            const auto offset = size - tail.bytes.size();
+            if (pread(fd, tail.bytes.data(), tail.bytes.size(), offset) ==
+                ssize_t(tail.bytes.size()))
+                tail.offset = offset;
+        }
         auto p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
         require(p != MAP_FAILED, "cannot map VTR file", ErrorCode::io);
@@ -43,6 +57,17 @@ struct Mapping {
     }
 };
 
+View unpack_run(View blob, Bytes& scratch) {
+    Cursor input(blob);
+    if (input.byte() == static_cast<std::uint8_t>(Codec::stored)) {
+        const auto size = input.var();
+        require(size < (1u << 30) && size == input.data.size(), "invalid stored waveform run");
+        return input.data;
+    }
+    scratch = decompress(blob);
+    return scratch;
+}
+
 struct WaveGroupEntry {
     Id id;
     std::uint32_t length;
@@ -57,6 +82,24 @@ struct SignalBlock {
     View predecessors, containers;
 };
 
+struct TimeAxis {
+    Time first;
+    std::uint32_t count, prefix;
+    std::vector<Time> tail;
+
+    Time operator[](std::size_t index) const {
+        return index < prefix ? first + index : tail[index - prefix];
+    }
+
+    std::size_t lower_index(Time time) const {
+        if (time <= first)
+            return 0;
+        if (time - first < prefix)
+            return time - first;
+        return prefix + (std::lower_bound(tail.begin(), tail.end(), time) - tail.begin());
+    }
+};
+
 struct Group {
     std::size_t first = 0, count = 0;
     std::vector<Id> aliases;
@@ -65,7 +108,7 @@ struct Group {
         return aliases.empty() ? none : aliases[local];
     }
 
-    Bytes frame;
+    View packed_frame;
 
     struct Run {
         std::size_t first, count;
@@ -98,8 +141,8 @@ struct Reader::Impl {
     mutable bool times_loaded = false;
     mutable std::unique_ptr<std::atomic_bool[]> verified;
 
-    explicit Impl(const std::string& path, ReaderOptions options)
-        : file(path), verify_crc(options.verify_crc) {
+    explicit Impl(const std::string& path, ReaderOptions options, DirectoryTail tail = {})
+        : file(path, tail), verify_crc(options.verify_crc) {
         require(std::equal(magic.begin(), magic.end(), file.address), "invalid VTR magic");
         Cursor header(file.slice(8, 24));
         require(header.fixed<std::uint16_t>() == format_major &&
@@ -110,21 +153,32 @@ struct Reader::Impl {
         require(std::any_of(identity.begin(), identity.end(), [](auto b) { return b != 0; }),
                 "missing recording identity");
         std::copy(identity.begin(), identity.end(), recording.begin());
+        auto footer = [&](std::uint64_t offset, std::uint64_t length) -> View {
+            auto mapped = file.slice(offset, length);
+            return offset < tail.offset ? mapped
+                                        : View(tail.bytes).subspan(offset - tail.offset, length);
+        };
         bool directory = false;
         if (file.size >= 56 &&
-            std::equal(trailer.begin(), trailer.end(), file.address + file.size - 8)) {
-            auto off = load<std::uint64_t>(file.slice(file.size - 24, 8));
-            auto len = load<std::uint64_t>(file.slice(file.size - 16, 8));
+            std::equal(trailer.begin(), trailer.end(), footer(file.size - 8, 8).begin())) {
+            auto off = load<std::uint64_t>(footer(file.size - 24, 8));
+            auto len = load<std::uint64_t>(footer(file.size - 16, 8));
             if (len == file.size && off >= 32 && off <= file.size - 48) {
-                auto d = section_at(off);
+                auto d = section_at(off, footer(off, 24));
                 require(d.kind == 7 && d.length == file.size - off - 48,
                         "invalid directory bounds");
-                Cursor r(payload(d, true));
+                auto directory_bytes = footer(off + 24, d.length);
+                auto directory_crc = checksum(directory_bytes);
+                const auto expected_crc = load<std::uint32_t>(footer(off + 16, 4));
+                require(!expected_crc || directory_crc == expected_crc,
+                        "directory checksum mismatch");
+                Cursor r(directory_bytes);
                 auto n = r.fixed<std::uint64_t>();
                 stats.recovered_dropped = r.fixed<std::uint64_t>();
                 require((d.flags & ~2u) == 0 && ((d.flags & 2) || stats.recovered_dropped == 0),
                         "invalid directory recovery state");
                 require(n <= r.data.size() / 48, "invalid directory entry count");
+                sections.reserve(n);
                 std::uint64_t previous = 32;
                 for (std::uint64_t i = 0; i < n; ++i) {
                     Section s;
@@ -147,8 +201,7 @@ struct Reader::Impl {
                 }
                 r.done();
                 require(previous == off, "directory omits sections");
-                source_fingerprint =
-                    TraceFingerprint{recording, file.size, checksum(payload(d, true))};
+                source_fingerprint = TraceFingerprint{recording, file.size, directory_crc};
                 directory = true;
                 stats.recovered = (d.flags & 2) != 0;
             }
@@ -211,9 +264,16 @@ struct Reader::Impl {
             case 2: {
                 auto raw = decompress(payload(s));
                 Cursor r(raw);
-                require(r.id() == strings.size(), "noncontiguous string identifiers");
+                auto first = r.id();
+                require(first == strings.size(), "noncontiguous string identifiers");
                 auto n = r.var();
                 require(n <= r.data.size(), "invalid string count");
+                if (directory)
+                    require(s.aux0 == first && s.aux1 == n, "string directory range mismatch");
+                else {
+                    s.aux0 = first;
+                    s.aux1 = n;
+                }
                 if (strings.size() + n > strings.capacity()) {
                     strings.reserve(std::max(strings.size() + static_cast<std::size_t>(n),
                                              strings.capacity() * 2));
@@ -229,7 +289,18 @@ struct Reader::Impl {
             }
             case 3:
                 require(have_meta, "hierarchy precedes metadata");
-                read_nodes(s);
+                {
+                    auto first = nodes.size();
+                    read_nodes(s);
+                    auto count = nodes.size() - first;
+                    if (directory)
+                        require(s.aux0 == first && s.aux1 == count,
+                                "hierarchy directory range mismatch");
+                    else {
+                        s.aux0 = first;
+                        s.aux1 = count;
+                    }
+                }
                 break;
             case 4: {
                 require(have_meta, "signal block precedes metadata");
@@ -354,7 +425,11 @@ struct Reader::Impl {
     }
 
     Section section_at(std::uint64_t offset) const {
-        Cursor r(file.slice(offset, 24));
+        return section_at(offset, file.slice(offset, 24));
+    }
+
+    Section section_at(std::uint64_t offset, View header) const {
+        Cursor r(header);
         Section s;
         s.offset = offset;
         s.kind = r.fixed<std::uint32_t>();
@@ -483,19 +558,24 @@ struct Reader::Impl {
             case Node::enum_table: {
                 auto n_entries = r.var();
                 require(n_entries <= r.data.size() / 2, "invalid enumeration count");
+                if (n_entries)
+                    n.ensure_details().entries.reserve(n_entries);
                 for (std::uint64_t j = 0; j < n_entries; ++j) {
                     auto a = r.id(), b = r.id();
                     string_id(a);
                     string_id(b);
-                    n.entries.emplace_back(a, b);
+                    n.details->entries.emplace_back(a, b);
                 }
                 break;
             }
             default:
                 throw Error(ErrorCode::corrupt_data, "unknown node kind");
             }
-            n.attrs = decode_attrs(r);
-            attrs_valid(n.attrs);
+            auto attributes = decode_attrs(r);
+            if (!attributes.empty()) {
+                attrs_valid(attributes);
+                n.ensure_details().attributes = std::move(attributes);
+            }
             nodes.push_back(std::move(n));
         }
         r.done();
@@ -515,22 +595,39 @@ struct Reader::Impl {
         return false;
     }
 
-    std::vector<Time> block_times(const SignalBlock& b) const {
+    TimeAxis block_times(const SignalBlock& b) const {
+        TimeAxis axis{b.begin, b.n_times, b.n_times, {}};
+        if (!b.tt_len) {
+            require(b.n_times <= implicit_tick_limit && b.end - b.begin == b.n_times - 1,
+                    "invalid implicit time axis");
+            return axis;
+        }
         auto raw = decompress(unchecked_payload(b.section).subspan(40, b.tt_len));
         Cursor r(raw);
-        require(b.n_times <= raw.size(), "invalid time table count");
-        std::vector<Time> result;
-        result.reserve(b.n_times);
-        Time t = 0;
-        for (Id i = 0; i < b.n_times; ++i) {
+        auto time = r.var();
+        require(time == b.begin, "time table start mismatch");
+        axis.prefix = 1;
+        if (!r.empty() && r.data.front() == 0) {
+            r.byte();
+            auto prefix = r.var();
+            require(prefix >= 2 && prefix <= implicit_tick_limit && prefix < b.n_times &&
+                        prefix - 1 <= b.end - b.begin,
+                    "invalid consecutive tick prefix");
+            axis.prefix = static_cast<Id>(prefix);
+            time += prefix - 1;
+        }
+        const auto remaining = b.n_times - axis.prefix;
+        require(remaining <= r.data.size(), "invalid time table count");
+        axis.tail.reserve(remaining);
+        for (Id i = 0; i < remaining; ++i) {
             auto delta = r.var();
-            require(delta <= forever - t && (i == 0 || delta > 0), "invalid time table ordering");
-            t += delta;
-            result.push_back(t);
+            require(delta && delta <= forever - time, "invalid time table ordering");
+            time += delta;
+            axis.tail.push_back(time);
         }
         r.done();
-        require(result.front() == b.begin && result.back() == b.end, "time table bounds mismatch");
-        return result;
+        require(time == b.end, "time table end mismatch");
+        return axis;
     }
 
     std::optional<Group> group(const SignalBlock& b, Id group_id) const {
@@ -558,7 +655,7 @@ struct Reader::Impl {
             require(result.alias(local) == none, "duplicate alias");
             result.aliases[local] = target;
         }
-        result.frame = decompress(c.blob());
+        result.packed_frame = c.blob();
         auto n = c.var();
         require(n <= result.count, "invalid run count");
 
@@ -569,6 +666,8 @@ struct Reader::Impl {
         };
 
         std::vector<Descriptor> descriptors;
+        descriptors.reserve(n);
+        result.runs.reserve(n);
         std::size_t total = 0;
         for (std::uint64_t i = 0; i < n; ++i) {
             auto count = c.var(), x = c.var(), size = c.var();
@@ -588,7 +687,8 @@ struct Reader::Impl {
     }
 
     Bytes frame_value(const Group& g, Id signal) const {
-        Cursor r(g.frame);
+        auto frame = decompress(g.packed_frame);
+        Cursor r(frame);
         Bytes result;
         for (std::size_t s = g.first; s < g.first + g.count; ++s) {
             auto k = signals[s];
@@ -601,8 +701,61 @@ struct Reader::Impl {
         return result;
     }
 
-    bool column(Id signal, View column, unsigned x, const std::vector<Time>& tt, Time begin,
-                Time end, const std::function<bool(Time, Id, const SignalValue&)>& visit) const {
+    bool regular_words(Cursor input, SignalKind kind, Id signal, const TimeAxis& times, Time begin,
+                       Time end,
+                       const std::function<bool(Time, Id, const SignalValue&)>& visit) const {
+        const auto count = input.var(), first = input.var(), stride = input.var();
+        const auto mode = input.byte();
+        require(kind.type == SignalKind::bits && kind.states == 2 && kind.width <= 64 &&
+                    count >= 2 && count <= implicit_tick_limit && first < times.count && stride &&
+                    stride <= (times.count - 1 - first) / (count - 1) && mode <= 1,
+                "invalid regularly sampled words");
+        const auto lower = times.lower_index(begin);
+        const auto skip = lower > first ? 1 + (lower - first - 1) / stride : 0;
+        const auto width = (kind.width + 7) / 8;
+        const auto mask = UINT64_MAX >> (64 - kind.width);
+        if (!mode) {
+            require(input.data.size() == count * width, "invalid regular word data length");
+            for (auto i = skip; i < count; ++i) {
+                auto time = times[first + i * stride];
+                if (time > end)
+                    break;
+                auto bytes = input.data.subspan(i * width, width);
+                require(!(kind.width % 8) || !(bytes.back() >> (kind.width % 8)),
+                        "nonzero word padding");
+                if (!visit(time, signal, {kind, bytes}))
+                    return false;
+            }
+            return true;
+        }
+        for (std::uint64_t start = 0; start < count;) {
+            auto length = input.var(), initial = input.var();
+            require(length && length <= count - start && initial <= mask,
+                    "invalid regular word run");
+            auto delta = length > 1 ? input.var() : 0;
+            require(delta <= mask, "invalid regular word increment");
+            for (auto i = std::max(start, skip); i < start + length; ++i) {
+                auto time = times[first + i * stride];
+                if (time > end)
+                    return true;
+                auto word = (initial + (i - start) * delta) & mask;
+                std::array<std::uint8_t, 8> bytes;
+                if constexpr (std::endian::native == std::endian::little)
+                    std::memcpy(bytes.data(), &word, sizeof(word));
+                else
+                    for (unsigned b = 0; b < width; ++b)
+                        bytes[b] = word >> (b * 8);
+                if (!visit(time, signal, {kind, View(bytes).first(width)}))
+                    return false;
+            }
+            start += length;
+        }
+        input.done();
+        return true;
+    }
+
+    bool column(Id signal, View column, unsigned x, const TimeAxis& tt, Time begin, Time end,
+                const std::function<bool(Time, Id, const SignalValue&)>& visit) const {
         if (column.empty()) {
             return true;
         }
@@ -612,6 +765,27 @@ struct Reader::Impl {
         if (kind.type == SignalKind::bits && kind.width == 1) {
             std::uint8_t code = 255;
             const SignalValue sample{kind, View(&code, 1)};
+            if (column.front() == 0) {
+                r.byte();
+                const auto count = r.var(), first = r.var(), step = r.var();
+                r.done();
+                const auto start = first >> 5;
+                require(count >= 2 && count <= implicit_tick_limit && (first & 1) &&
+                            (first & 31) <= 3 && start < tt.count && step &&
+                            step <= (tt.count - 1 - start) / (count - 1),
+                        "invalid periodic bit column");
+                const auto begin_index = tt.lower_index(begin);
+                const auto skip = begin_index > start ? 1 + (begin_index - start - 1) / step : 0;
+                for (auto n = skip; n < count; ++n) {
+                    auto time = tt[start + n * step];
+                    if (time > end)
+                        break;
+                    code = ((first >> 1) & 1) ^ (n & 1);
+                    if (!visit(time, signal, sample))
+                        return false;
+                }
+                return true;
+            }
             while (!r.empty()) {
                 auto entry = r.var();
                 auto delta = entry >> (entry & 1 ? 5 : 1);
@@ -623,7 +797,7 @@ struct Reader::Impl {
                     require(code < 2, "invalid bit toggle");
                     code ^= 1;
                 }
-                require(index < tt.size() && code < kind.states, "invalid bit column");
+                require(index < tt.count && code < kind.states, "invalid bit column");
                 auto time = tt[index];
                 if (time > end) {
                     break;
@@ -635,6 +809,8 @@ struct Reader::Impl {
             return true;
         }
         auto word = r.var();
+        if (!word)
+            return regular_words(r, kind, signal, tt, begin, end, visit);
         auto header_len = word >> 2;
         Cursor headers(r.take(header_len));
         auto values = r.data;
@@ -684,7 +860,7 @@ struct Reader::Impl {
             auto delta = kind.type == SignalKind::bits ? h >> 1 : h;
             require(delta <= forever - index, "signal time overflow");
             index += delta;
-            require(index < tt.size(), "signal time index exceeds table");
+            require(index < tt.count, "signal time index exceeds table");
             View value;
             if (kind.type == SignalKind::varlen) {
                 value = v.blob();
@@ -721,7 +897,7 @@ struct Reader::Impl {
         return true;
     }
 
-    bool one_signal(const SignalBlock& b, const Group& g, Id signal, const std::vector<Time>& times,
+    bool one_signal(const SignalBlock& b, const Group& g, Id signal, const TimeAxis& times,
                     Time begin, Time end,
                     const std::function<bool(Time, Id, const SignalValue&)>& visit) const {
         auto target = g.alias(static_cast<Id>(signal - g.first));
@@ -735,18 +911,22 @@ struct Reader::Impl {
         }
         for (auto& run : g.runs) {
             if (signal >= run.first && signal < run.first + run.count) {
-                auto raw = decompress(run.bytes);
+                Bytes scratch;
+                auto raw = unpack_run(run.bytes, scratch);
                 Cursor r(raw);
-                std::vector<std::size_t> sizes;
+                std::size_t offset = 0, length = 0, total = 0;
                 for (std::size_t i = 0; i < run.count; ++i) {
-                    sizes.push_back(r.var());
-                }
-                for (std::size_t i = 0; i < run.count; ++i) {
-                    auto col = r.take(sizes[i]);
+                    auto size = r.var();
+                    require(size <= raw.size() - total, "signal column exceeds run");
                     if (run.first + i == signal) {
-                        return column(signal, col, run.transform, times, begin, end, visit);
+                        offset = total;
+                        length = size;
                     }
+                    total += size;
                 }
+                require(total == r.data.size(), "signal columns do not cover run");
+                return column(signal, r.data.subspan(offset, length), run.transform, times, begin,
+                              end, visit);
             }
         }
         throw Error(ErrorCode::corrupt_data, "missing signal run");
@@ -789,22 +969,33 @@ struct Reader::Impl {
             auto times = block_times(b);
             std::vector<std::optional<Group>> groups;
             groups.reserve(b.n_groups);
-            std::vector<Id> alias_heads, next_alias;
+            std::vector<Id> offsets, aliases;
             for (Id g = 0; g < b.n_groups; ++g) {
                 groups.push_back(this->group(b, g));
-                if (groups.back() && !groups.back()->aliases.empty()) {
-                    if (alias_heads.empty()) {
-                        alias_heads.resize(b.n_signals, none);
-                        next_alias.resize(b.n_signals, none);
-                    }
-                    auto& group = *groups.back();
-                    for (Id local = 0; local < group.count; ++local) {
-                        auto target = group.alias(local);
-                        if (target != none) {
-                            auto id = static_cast<Id>(group.first + local);
-                            next_alias[id] = alias_heads[target];
-                            alias_heads[target] = id;
-                        }
+                if (!groups.back() || groups.back()->aliases.empty())
+                    continue;
+                if (offsets.empty())
+                    offsets.resize(std::size_t(b.n_signals) + 1);
+                for (auto target : groups.back()->aliases)
+                    if (target != none)
+                        ++offsets[target];
+            }
+            if (!offsets.empty()) {
+                std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+                aliases.resize(offsets.back());
+                // Fill in reverse declaration order to preserve change visitor ordering.
+                for (const auto& group : groups) {
+                    if (!group)
+                        continue;
+                    for (std::size_t i = 0; i < group->aliases.size(); ++i) {
+                        auto target = group->aliases[i];
+                        if (target == none)
+                            continue;
+                        const auto& owner = groups[target / b.group_size];
+                        require(owner &&
+                                    owner->alias(static_cast<Id>(target - owner->first)) == none,
+                                "alias target is absent or aliased");
+                        aliases[--offsets[target]] = static_cast<Id>(group->first + i);
                     }
                 }
             }
@@ -815,22 +1006,16 @@ struct Reader::Impl {
                     }
                 }
             }
-            for (Id target = 0; target < alias_heads.size(); ++target) {
-                if (alias_heads[target] == none) {
-                    continue;
-                }
-                auto& owner = groups[target / b.group_size];
-                require(owner && owner->alias(static_cast<Id>(target - owner->first)) == none,
-                        "alias target is absent or aliased");
-            }
             for (auto& group : groups) {
                 if (!group) {
                     continue;
                 }
                 for (auto& run : group->runs) {
-                    auto raw = decompress(run.bytes);
+                    Bytes scratch;
+                    auto raw = unpack_run(run.bytes, scratch);
                     Cursor r(raw);
                     std::vector<std::size_t> sizes;
+                    sizes.reserve(run.count);
                     for (std::size_t i = 0; i < run.count; ++i) {
                         sizes.push_back(r.var());
                     }
@@ -841,8 +1026,11 @@ struct Reader::Impl {
                             require(col.empty(), "aliased signal has its own column");
                             continue;
                         }
-                        auto copies = alias_heads.empty() ? none : alias_heads[id];
-                        if (copies == none) {
+                        const auto copies = offsets.empty()
+                                                ? std::span<const Id>{}
+                                                : std::span<const Id>(aliases).subspan(
+                                                      offsets[id], offsets[id + 1] - offsets[id]);
+                        if (copies.empty()) {
                             if (!column(id, col, run.transform, times, begin, end, visit)) {
                                 return;
                             }
@@ -851,8 +1039,7 @@ struct Reader::Impl {
                                                if (!visit(t, signal, value)) {
                                                    return false;
                                                }
-                                               for (auto alias = copies; alias != none;
-                                                    alias = next_alias[alias]) {
+                                               for (auto alias : copies) {
                                                    if (!visit(t, alias, value)) {
                                                        return false;
                                                    }
@@ -1019,7 +1206,8 @@ void Reader::validate_waveforms() const {
             return true;
         },
         [&](const Group& group) {
-            Cursor r(group.frame);
+            auto frame = decompress(group.packed_frame);
+            Cursor r(frame);
             for (std::size_t signal = group.first; signal < group.first + group.count; ++signal) {
                 auto kind = p.signals[signal];
                 auto value =
@@ -1094,7 +1282,9 @@ const std::vector<Time>& Reader::time_table() const {
     if (!p.times_loaded) {
         for (auto& b : p.waves) {
             p.payload(b.section);
-            for (auto time : p.block_times(b)) {
+            auto axis = p.block_times(b);
+            for (std::uint32_t i = 0; i < axis.count; ++i) {
+                auto time = axis[i];
                 if (p.all_times.empty() || p.all_times.back() != time) {
                     p.all_times.push_back(time);
                 }

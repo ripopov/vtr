@@ -32,10 +32,7 @@ ContainerReader::ContainerReader(const std::string& path, bool verify_checksums,
     std::size_t value_count = 0;
     for (const auto& section : native_.sections()) {
         if (section.kind == 2) {
-            auto raw = d::decompress(native_.section_data(section));
-            d::Cursor r(raw);
-            auto first = r.var(), count = r.var();
-            string_count = first + count;
+            string_count = section.aux0 + section.aux1;
         } else if (section.kind == 11) {
             value_count = section.aux0 + section.aux1;
         } else if (section.kind == 10) {
@@ -44,12 +41,7 @@ ContainerReader::ContainerReader(const std::string& path, bool verify_checksums,
                 for (const auto& attr : types_->attributes(id))
                     d::validate_value(attr.value, string_count, value_count);
         } else if (section.kind == 3) {
-            auto raw = d::decompress(native_.section_data(section));
-            d::Cursor r(raw);
-            auto first = r.id(), count = r.id();
-            d::require(first <= nodes.size() && count <= nodes.size() - first,
-                       "hierarchy chunk exceeds nodes");
-            for (std::size_t id = first; id < std::size_t(first) + count; ++id) {
+            for (auto id = section.aux0; id < section.aux0 + section.aux1; ++id) {
                 const auto& node = nodes[id];
                 if (node.kind != vtr::detail::wire::Node::generator) {
                     continue;
@@ -59,9 +51,9 @@ ContainerReader::ContainerReader(const std::string& path, bool verify_checksums,
                                      record_kind(native_.string(node.aux)), node.payload_type});
             }
         } else if (section.kind == 5 || section.kind == 9) {
-            d::require(blocks_.emplace(section.block_number, section_index).second,
-                       "duplicate block number");
-            block_declarations_[section.block_number] = {string_count, value_count};
+            auto [slot, inserted] = blocks_.try_emplace(
+                section.block_number, section_index, string_count, value_count, nullptr, nullptr);
+            d::require(inserted, "duplicate block number");
             if (section.kind == 9) {
                 auto parsed =
                     std::make_unique<RecordBlockView>(native_.section_data(section), *types_,
@@ -70,7 +62,7 @@ ContainerReader::ContainerReader(const std::string& path, bool verify_checksums,
                 d::require(view.number() == section.block_number && view.begin() == section.aux0 &&
                                view.end() == section.aux1,
                            "record block directory mismatch");
-                record_views_.emplace(section.block_number, std::move(parsed));
+                slot->second.records = std::move(parsed);
             } else {
                 auto parsed = std::make_unique<TransactionBlockView>(
                     native_.section_data(section), *types_, generators_, string_count,
@@ -81,7 +73,7 @@ ContainerReader::ContainerReader(const std::string& path, bool verify_checksums,
                                view.bounds().begin == section.aux0 &&
                                view.bounds().end == section.aux1,
                            "transaction block directory mismatch");
-                transaction_views_.emplace(section.block_number, std::move(parsed));
+                slot->second.transactions = std::move(parsed);
             }
         }
         ++section_index;
@@ -90,17 +82,17 @@ ContainerReader::ContainerReader(const std::string& path, bool verify_checksums,
 
 const vtr::detail::wire::ContainerSection* ContainerReader::block(std::uint64_t number) const {
     auto i = blocks_.find(number);
-    return i == blocks_.end() ? nullptr : &native_.sections()[i->second];
+    return i == blocks_.end() ? nullptr : &native_.sections()[i->second.section];
 }
 
 const RecordBlockView* ContainerReader::record_block(std::uint64_t number) const {
-    auto i = record_views_.find(number);
-    return i == record_views_.end() ? nullptr : i->second.get();
+    auto i = blocks_.find(number);
+    return i == blocks_.end() ? nullptr : i->second.records.get();
 }
 
 const TransactionBlockView* ContainerReader::transaction_block(std::uint64_t number) const {
-    auto i = transaction_views_.find(number);
-    return i == transaction_views_.end() ? nullptr : i->second.get();
+    auto i = blocks_.find(number);
+    return i == blocks_.end() ? nullptr : i->second.transactions.get();
 }
 
 void ContainerReader::records(RecordQuery query,
@@ -168,9 +160,9 @@ void ContainerReader::validate_transaction_blocks() const {
             continue;
         }
         TransactionBlockView view(native_.section_data(section, true), *types_, generators_,
-                                  block_declarations_.at(section.block_number).strings,
-                                  default_payload_limit, native_.strings());
-        view.value_count(block_declarations_.at(section.block_number).values);
+                                  blocks_.at(section.block_number).strings, default_payload_limit,
+                                  native_.strings());
+        view.value_count(blocks_.at(section.block_number).values);
         view.validate();
     }
 }
@@ -182,7 +174,7 @@ void ContainerReader::validate_record_blocks() const {
             continue;
         }
         RecordBlockView view(native_.section_data(section, true), *types_, generators_,
-                             block_declarations_.at(section.block_number).strings);
+                             blocks_.at(section.block_number).strings);
         view.validate();
         view.query({}, [&](const auto& record) {
             d::require(ids.insert(record.id).second, "duplicate global record identifier");

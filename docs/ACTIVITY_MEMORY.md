@@ -7,6 +7,13 @@ decoding buffers and retained activity vectors are checked before allocation;
 vector growth uses the remaining reservation when ordinary doubling would exceed
 it. Genuine exhaustion returns a memory-limit error.
 
+Each waveform run carries a length for every column. The builder subtracts
+the minimum size of that length table when bounding how many columns can
+contain samples. If the estimate would restrict parallel scans and the run
+fits in one worker's share, the builder reads the individual lengths and
+regular sample counts to refine the reservation. A sparse group can therefore
+share the budget with other blocks even if it declares many signals.
+
 Canonical columns are decoded once. Dynamic aliases append signal rows pointing
 at the canonical row's immutable range slice, including its logical change
 count. Shared ranges preserve per-signal statistics and cross-block stitching

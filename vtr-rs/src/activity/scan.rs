@@ -42,8 +42,11 @@ impl BlockScan {
     }
     #[must_use]
     pub fn estimate(rows: u64, points: u64) -> u64 {
-        rows.saturating_mul(std::mem::size_of::<Row>() as u64)
-            .saturating_add(points.saturating_mul(32))
+        // reserve() starts at four elements and can double either vector.
+        let capacity = |count: u64| count.saturating_mul(2).max(4);
+        capacity(rows)
+            .saturating_mul(std::mem::size_of::<Row>() as u64)
+            .saturating_add(capacity(points).saturating_mul(std::mem::size_of::<Stretch>() as u64))
     }
     pub(super) fn set_limit(&mut self, limit: u64) {
         self.limit = limit;

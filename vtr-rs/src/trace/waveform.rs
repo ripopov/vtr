@@ -280,28 +280,11 @@ fn group<'a>(
 }
 
 fn times(payload: &[u8], header: &BlockHeader) -> Result<Vec<u64>> {
+    if let Some(times) = header.implicit_times()? {
+        return Ok(times);
+    }
     let raw = wire::decompress_any(&payload[40..header.index_off()])?;
-    let mut cursor = Cursor::new(&raw);
-    if header.n_times as usize > cursor.remaining() {
-        return Err(Error::Corrupt("invalid wave time count"));
-    }
-    let mut out = Vec::with_capacity(header.n_times as usize);
-    let mut time = 0u64;
-    for index in 0..header.n_times {
-        let delta = cursor.var()?;
-        if index != 0 && delta == 0 {
-            return Err(Error::Corrupt("duplicate wave timestamp"));
-        }
-        time = time
-            .checked_add(delta)
-            .ok_or_else(|| Error::corrupt("wave timestamp overflow"))?;
-        out.push(time);
-    }
-    cursor.done()?;
-    if out.first() != Some(&header.start_time) || out.last() != Some(&header.end_time) {
-        return Err(Error::Corrupt("wave time table bounds disagree"));
-    }
-    Ok(out)
+    header.explicit_times(&raw)
 }
 
 fn run_columns(run: &Run<'_>) -> Result<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
@@ -379,6 +362,34 @@ fn column(
     }
     let mut time_index = 0u64;
     if let SignalKind::Bits { width: 1, states } = kind {
+        if column[0] == 0 {
+            let run = block::PeriodicBit::parse(column)?;
+            if (run.first + (run.count - 1) * run.step) as usize >= times.len() {
+                return Err(Error::Corrupt("periodic wave exceeds time table"));
+            }
+            let begin = times.partition_point(|&time| time < window.first);
+            let skip = begin
+                .saturating_sub(run.first as usize)
+                .div_ceil(run.step as usize);
+            for n in skip..run.count as usize {
+                let time = times[run.first as usize + n * run.step as usize];
+                if time > window.last {
+                    break;
+                }
+                let code = run.code as usize ^ (n & 1);
+                if !visit(
+                    time,
+                    SignalValue::Bits {
+                        width: 1,
+                        states,
+                        data: &block::CODE_BYTES[code..=code],
+                    },
+                ) {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         let mut cursor = Cursor::new(column);
         let mut code = 255u8;
         while cursor.remaining() != 0 {
@@ -421,6 +432,77 @@ fn column(
             {
                 return Ok(false);
             }
+        }
+        return Ok(true);
+    }
+    if column[0] == 0 {
+        let words = block::RegularWords::parse(column, kind)?;
+        let SignalKind::Bits { width, states } = kind else {
+            unreachable!()
+        };
+        let bytes = kind.packed_len().unwrap();
+        let mask = u64::MAX >> (64 - width);
+        if (words.first + (words.count - 1) * words.stride) as usize >= times.len() {
+            return Err(Error::Corrupt("regular words exceed time table"));
+        }
+        let lower = times.partition_point(|&time| time < window.first);
+        let skip = lower
+            .saturating_sub(words.first as usize)
+            .div_ceil(words.stride as usize);
+        let time_at = |i: usize| times[words.first as usize + i * words.stride as usize];
+        let mut data = Cursor::new(words.bytes);
+        if words.mode == 0 {
+            for i in skip..words.count as usize {
+                let time = time_at(i);
+                if time > window.last {
+                    break;
+                }
+                let value = &words.bytes[i * bytes..(i + 1) * bytes];
+                packed(kind, states, value)?;
+                if !visit(
+                    time,
+                    SignalValue::Bits {
+                        width,
+                        states,
+                        data: value,
+                    },
+                ) {
+                    return Ok(false);
+                }
+            }
+        } else {
+            let mut start = 0;
+            while start < words.count as usize {
+                let length = data.var()?;
+                let first = data.var()?;
+                if length == 0 || length > u64::from(words.count) - start as u64 || first > mask {
+                    return Err(Error::Corrupt("invalid regular word run"));
+                }
+                let delta = if length > 1 { data.var()? } else { 0 };
+                if delta > mask {
+                    return Err(Error::Corrupt("invalid regular word increment"));
+                }
+                for i in skip.max(start)..start + length as usize {
+                    let time = time_at(i);
+                    if time > window.last {
+                        return Ok(true);
+                    }
+                    let word = first.wrapping_add(((i - start) as u64).wrapping_mul(delta)) & mask;
+                    let value = word.to_le_bytes();
+                    if !visit(
+                        time,
+                        SignalValue::Bits {
+                            width,
+                            states,
+                            data: &value[..bytes],
+                        },
+                    ) {
+                        return Ok(false);
+                    }
+                }
+                start += length as usize;
+            }
+            data.done()?;
         }
         return Ok(true);
     }

@@ -138,6 +138,23 @@ void numeric_selection(const std::filesystem::path& path) {
         ids.push_back(owner.id());
     }
     writer.close();
+    std::optional<vt::PayloadView> saved_payload;
+    std::optional<vt::Record> saved_record;
+    {
+        vt::Reader stream(path);
+        stream.transactions({}, [&](const vt::Record& record) {
+            if (record.id() == ids[1])
+                saved_payload = record.payload();
+            if (record.id() == ids[2])
+                saved_record = record;
+            return vt::Flow::next;
+        });
+    }
+    check(saved_payload && saved_payload->as<Payload>() == Payload{UINT64_MAX - 1, 1, 2} &&
+              saved_record && saved_record->id() == ids[2] &&
+              saved_record->payload().as<Payload>() == Payload{UINT64_MAX - 2, 2, 4},
+          "streaming later transactions changed a retained record or payload");
+
     vt::Reader reader(path);
     for (unsigned source : {0, 1, 0}) {
         const std::vector<unsigned> expected =

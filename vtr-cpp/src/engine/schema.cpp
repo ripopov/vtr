@@ -147,12 +147,15 @@ void compile_scalars(const Types& types, Type& type) {
         std::all_of(type.scalar_program.begin(), type.scalar_program.end(), [](auto p) {
             return p == Primitive::u64 || p == Primitive::time || p == Primitive::pointer;
         });
-    type.validates_by_size =
-        type.fixed_size.has_value() && type.flat_scalars &&
-        std::all_of(type.scalar_program.begin(), type.scalar_program.end(), [](auto p) {
-            return (p >= Primitive::i8 && p <= Primitive::f64) || p == Primitive::time ||
-                   p == Primitive::pointer || p == Primitive::fixed || p == Primitive::ufixed;
-        });
+    if (type.fixed_size && type.flat_scalars) {
+        std::uint32_t offset = 0;
+        for (auto primitive : type.scalar_program) {
+            if (primitive == Primitive::str || primitive == Primitive::boolean)
+                type.checked_fields.emplace_back(offset, primitive);
+            offset += widths[unsigned(primitive)];
+        }
+        type.validates_by_size = type.checked_fields.empty();
+    }
 }
 
 void scalar_validate(Primitive p, Cursor& row, std::uint64_t strings) {
@@ -543,8 +546,15 @@ void Types::read_declarations(View data, std::uint64_t string_count) {
 void Types::validate(TypeId type, View payload, std::uint64_t string_count) const {
     require(payload.size() <= UINT32_MAX, "payload exceeds u32");
     const auto& schema = (*this)[type];
-    if (schema.validates_by_size) {
+    if (schema.fixed_size && schema.flat_scalars) {
         require(payload.size() == *schema.fixed_size, "fixed typed payload size mismatch");
+        for (auto [offset, primitive] : schema.checked_fields) {
+            if (primitive == Primitive::boolean)
+                require(payload[offset] <= 1, "invalid bool argument");
+            else
+                require(d::load<std::uint32_t>(payload.subspan(offset)) < string_count,
+                        "unknown argument string");
+        }
         return;
     }
     Cursor r(payload);
@@ -605,16 +615,9 @@ std::uint32_t ArgumentColumns::intern_text(std::string_view text) {
 void ArgumentColumns::append(const Types& types, TypeId type, View payload) {
     require(columns[3].empty(), "argument columns already finalized");
     require(payload.size() <= UINT32_MAX, "payload exceeds u32");
-    if (types[type].fixed_size == 0) {
-        require(payload.empty(), "trailing empty-type payload");
-        return;
-    }
-    const auto& schema = types[type];
-    if (schema.unsigned_words) {
-        require(payload.size() == *schema.fixed_size, "fixed typed payload size mismatch");
-        for (std::size_t offset = 0; offset < payload.size(); offset += 8) {
-            d::put(columns[0], d::load<std::uint64_t>(payload.subspan(offset, 8)));
-        }
+    if (types[type].fixed_size) {
+        types.validate(type, payload, string_count);
+        d::append(columns[4], payload);
         return;
     }
     Cursor row(payload);
@@ -709,8 +712,16 @@ void ArgumentReader::skip(const Types& types, TypeId type) {
 }
 
 Bytes ArgumentReader::decode(const Types& types, TypeId type, bool retain) {
-    if (types[type].fixed_size == 0) {
-        return {};
+    if (auto size = types[type].fixed_size) {
+        require(*size <= max_payload_bytes_, "typed payload byte limit exceeded");
+        Cursor misc(columns_[4]);
+        auto bytes = misc.take(*size);
+        types.validate(type, bytes, string_count_);
+        Bytes result;
+        if (retain)
+            result.assign(bytes.begin(), bytes.end());
+        columns_[4] = misc.data;
+        return result;
     }
     std::array<Cursor, 5> cursors;
     for (unsigned i = 0; i < 5; ++i) {

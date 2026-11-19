@@ -52,16 +52,16 @@ class ContainerReader {
     vtr::detail::wire::Reader native_;
     std::shared_ptr<Types> types_ = std::make_shared<Types>();
     Generators generators_;
-    std::unordered_map<std::uint64_t, std::size_t> blocks_;
 
-    struct DeclarationCounts {
+    struct Block {
+        std::size_t section;
         std::uint64_t strings;
         std::size_t values;
+        std::unique_ptr<RecordBlockView> records;
+        std::unique_ptr<TransactionBlockView> transactions;
     };
 
-    std::unordered_map<std::uint64_t, DeclarationCounts> block_declarations_;
-    std::unordered_map<std::uint64_t, std::unique_ptr<RecordBlockView>> record_views_;
-    std::unordered_map<std::uint64_t, std::unique_ptr<TransactionBlockView>> transaction_views_;
+    std::unordered_map<std::uint64_t, Block> blocks_;
 };
 
 RecordKind record_kind(std::string_view kind);

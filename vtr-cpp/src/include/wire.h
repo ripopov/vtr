@@ -178,8 +178,29 @@ struct Node {
     std::uint16_t type = 0;
     std::uint8_t direction = 0;
     bool alias = false;
-    Attributes attrs;
-    std::vector<std::pair<Id, Id>> entries;
+
+    struct Details {
+        Attributes attributes;
+        std::vector<std::pair<Id, Id>> entries;
+    };
+
+    std::unique_ptr<Details> details;
+
+    Details& ensure_details() {
+        if (!details)
+            details = std::make_unique<Details>();
+        return *details;
+    }
+
+    std::span<const Attribute> attributes() const {
+        return details ? std::span<const Attribute>(details->attributes)
+                       : std::span<const Attribute>{};
+    }
+
+    std::span<const std::pair<Id, Id>> entries() const {
+        return details ? std::span<const std::pair<Id, Id>>(details->entries)
+                       : std::span<const std::pair<Id, Id>>{};
+    }
 };
 
 struct Meta {

@@ -1,6 +1,6 @@
 # Typed records and payloads
 
-This is the normative typed-record portion of **VTR 3.5**. [SPEC.md](SPEC.md)
+This is the normative typed-record portion of **VTR 4.0**. [SPEC.md](SPEC.md)
 defines the container, compression, metadata, hierarchy, tagged attributes,
 waveforms, recovery, and activity sidecars. Together these documents describe
 the implemented format.
@@ -161,7 +161,12 @@ A present embedded-stage end stores `end-begin+1`, while zero means open.
 The one exceptional value `2^64`, for begin zero/end u64::MAX, is nine bytes
 `80` followed by `02` in hexadecimal. Other varints remain within `u64`.
 
-Schema traversal visits structure fields and array elements in order; a sequence
+A top-level argument whose datatype has a fixed canonical size occupies exactly that
+many consecutive bytes of the miscellaneous stream in canonical payload order.
+Readers validate the row against its datatype and the declarations in scope.
+A fixed-size argument consumes no bytes from the other four streams.
+
+For variable-size arguments, schema traversal visits structure fields and array elements in order; a sequence
 first consumes its element count, then recursively visits its elements. Enums
 use their integer underlying type. The five argument streams are:
 
@@ -450,8 +455,8 @@ u8  discriminator = 2
 u32 payload_type_id
 u32 row_count
 repeat 6 + payload_word_count times:
-    u8 width
-    width byte planes, each containing row_count bytes
+    u8 descriptor  (low nibble = width)
+    encoded column bytes
 ```
 
 Integers in this description use little-endian fixed width unless a field says
@@ -463,13 +468,26 @@ derived from the declaration and not repeated in the page.
 
 | Column | Unsigned value |
 |---|---|
-| 0 | Absolute global record ID |
+| 0 | Positive difference from the preceding global record ID, initially zero |
 | 1 | Index in this block's generator table |
-| 2 | Absolute begin time |
+| 2 | First begin time or signed delta from the preceding begin time |
 | 3 | Duration, `end - begin` |
 | 4 | Absolute parent ID, or zero |
 | 5 | `(span_kind << 4) \| status` |
 | 6 onward | Canonical payload words in declaration order |
+
+The first begin timestamp is absolute. Each later begin timestamp stores the
+ZigZag-encoded difference from the preceding row, with subtraction and
+reconstruction modulo 2^64.
+
+Payload columns may set bit 4 of the descriptor to encode the ZigZag difference
+between the word and its row's global record ID. Reconstruction adds the signed
+difference modulo 2⁶⁴. All other descriptor bits outside the width are zero.
+This predictor allows counters that follow record allocation to use narrow planes.
+Descriptors 9, 10 and 11 on a payload column select 1, 2 and 4 bits per
+unsigned word respectively. Values fill each byte from the least significant
+bits upward. Unused high bits in the final byte are zero and at least one
+value must be nonzero. All remaining columns store one byte plane per byte of width.
 
 All page rows are ordinary transactions with the declared payload type. Optional
 attributes, embedded events/stages, and child-block lists are empty; the page
@@ -477,7 +495,7 @@ contains no relations. A parent need not be absent. Generators, ownership,
 classification, times, and payloads obey all the usual validation rules.
 Transactions with located-child locators use the general layout.
 
-`width` is the smallest number of bytes sufficient to represent the largest
+For byte planes, `width` is the smallest number of bytes sufficient to represent the largest
 value in that column, from zero through eight. Zero means all values are zero
 and stores no plane bytes. For nonzero width, the last plane must contain a
 nonzero byte. Plane j contains byte j of every row's value, in row order:
@@ -520,7 +538,7 @@ generators and ID ranges before reading page data. Directory metadata and its
 declaration bounds are immutable; views expose them through read-only accessors.
 For blocks containing multiple generators, readers derive page membership from
 the generator column before decoding payloads. A bounded FIFO index retains
-these memberships so subsequent queries can skip unrelated pages before
+memberships that let subsequent queries skip unrelated pages before
 decompression. This index is derived data and adds no fields to the recording.
 Within general transaction pages, nonmatching owners consume and validate
 argument and attribute columns without retaining payloads or embedded detail.

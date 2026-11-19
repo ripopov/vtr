@@ -9,6 +9,7 @@
 #include <cmath>
 #include <format>
 #include <locale>
+#include <mutex>
 
 namespace vtr {
 namespace detail {
@@ -90,12 +91,33 @@ std::optional<RecordId> record_id(std::uint64_t id) {
     return id ? std::optional(RecordId(id)) : std::nullopt;
 }
 
+struct SmallRecord : RecordStorage {
+    std::array<std::uint8_t, 64> inline_payload;
+};
+
 std::shared_ptr<RecordStorage> base_storage(
     std::uint64_t id, std::uint64_t parent, std::optional<std::uint32_t> generator,
     std::uint64_t begin, std::uint64_t end, engine::RecordKind kind, engine::TypeId datatype,
     wire::detail::View payload, std::span<const wire::Attribute> attributes,
-    std::shared_ptr<const PayloadSchema> schema, std::optional<engine::RecordRef> retained = {}) {
-    auto result = std::make_shared<RecordStorage>();
+    std::shared_ptr<const PayloadSchema> schema, std::optional<engine::RecordRef> retained = {},
+    std::shared_ptr<SmallRecord>* reusable = nullptr) {
+    std::shared_ptr<RecordStorage> result;
+    if (!retained && !payload.empty() && payload.size() <= sizeof(SmallRecord::inline_payload)) {
+        // A retained Record or PayloadView owns the same control block.
+        auto small = reusable && reusable->use_count() == 1 ? std::move(*reusable)
+                                                            : std::make_shared<SmallRecord>();
+        if (reusable) {
+            small->events.clear();
+            small->stages.clear();
+            small->child_blocks.clear();
+            *reusable = small;
+        }
+        std::copy(payload.begin(), payload.end(), small->inline_payload.begin());
+        small->payload.bytes = engine::View(small->inline_payload).first(payload.size());
+        result = std::move(small);
+    } else {
+        result = std::make_shared<RecordStorage>();
+    }
     result->id = RecordId(id);
     result->kind = record_kind(kind);
     result->parent = record_id(parent);
@@ -109,7 +131,7 @@ std::shared_ptr<RecordStorage> base_storage(
     if (retained) {
         result->payload.backing = retained->retained_storage();
         result->payload.bytes = payload;
-    } else {
+    } else if (result->payload.bytes.empty() && !payload.empty()) {
         auto& owned = result->payload.backing.emplace<wire::Bytes>(payload.begin(), payload.end());
         result->payload.bytes = owned;
     }
@@ -120,6 +142,9 @@ std::shared_ptr<RecordStorage> base_storage(
 void owner_detail(RecordStorage& result, const engine::Transaction& owner) {
     result.status = static_cast<Status>(owner.status);
     result.span_kind = static_cast<SpanKind>(owner.span_kind);
+    result.events.reserve(owner.events.size());
+    result.stages.reserve(owner.stages.size());
+    result.child_blocks.reserve(owner.child_blocks.size());
     for (const auto& event : owner.events) {
         result.events.push_back({RecordId(event.id), event.time, StringId(event.name),
                                  decode_attributes(event.attributes)});
@@ -136,11 +161,12 @@ void owner_detail(RecordStorage& result, const engine::Transaction& owner) {
 std::shared_ptr<RecordStorage> record_storage(const engine::Transaction& tx,
                                               std::shared_ptr<const PayloadSchema> schema,
                                               const engine::ContainerReader& container,
-                                              std::optional<engine::RecordRef> retained = {}) {
+                                              std::optional<engine::RecordRef> retained = {},
+                                              std::shared_ptr<SmallRecord>* reusable = nullptr) {
     const auto& generator = container.generators()[tx.generator];
     auto result = base_storage(tx.id, tx.parent, tx.generator, tx.begin, tx.end, generator.kind,
                                generator.payload_type, tx.payload, tx.attributes, std::move(schema),
-                               std::move(retained));
+                               std::move(retained), reusable);
     owner_detail(*result, tx);
     return result;
 }
@@ -452,6 +478,7 @@ struct Reader::Impl {
     std::shared_ptr<const detail::PayloadSchema> schema;
     vtr::Metadata metadata;
     std::vector<Node> nodes;
+    std::once_flag nodes_ready;
     std::vector<Generator> generators;
     std::vector<DataType> types;
     std::vector<SignalKind> signals;
@@ -487,41 +514,14 @@ struct Reader::Impl {
         for (auto kind : backend.signals()) {
             signals.push_back(detail::signal_kind(kind));
         }
-        auto declarations = backend.nodes();
+        const auto declarations = backend.nodes();
+        // nodes() is noexcept. Reserve its result here and decode allocating metadata at open.
         nodes.reserve(declarations.size());
         generators.reserve(backend.container().generators().size());
+        bool has_details = false;
         for (std::uint32_t i = 0; i < declarations.size(); ++i) {
             const auto& node = declarations[i];
-            auto kind = node.kind == detail::wire::Node::scope        ? NodeKind::scope
-                        : node.kind == detail::wire::Node::generator  ? NodeKind::generator
-                        : node.kind == detail::wire::Node::enum_table ? NodeKind::enum_table
-                                                                      : NodeKind::signal;
-            nodes.push_back(
-                {NodeId(i),
-                 kind,
-                 StringId(node.name),
-                 node.parent == detail::wire::none ? std::nullopt
-                                                   : std::optional(ScopeId(node.parent)),
-                 node.signal == detail::wire::none ? std::nullopt
-                                                   : std::optional(SignalId(node.signal)),
-                 node.alias,
-                 detail::decode_attributes(node.attrs),
-                 {},
-                 {},
-                 {},
-                 {}});
-            auto& declared = nodes.back();
-            if (node.kind == detail::wire::Node::scope) {
-                declared.scope_kind = static_cast<ScopeKind>(node.type);
-                declared.component = StringId(node.aux);
-            } else if (node.kind == detail::wire::Node::variable) {
-                declared.variable =
-                    VariableDeclaration{static_cast<VariableType>(node.type),
-                                        static_cast<VariableDirection>(node.direction)};
-            } else if (node.kind == detail::wire::Node::enum_table) {
-                for (const auto& [name, value] : node.entries)
-                    declared.enum_entries.push_back({StringId(name), StringId(value)});
-            }
+            has_details |= bool(node.details);
             if (node.kind == detail::wire::Node::generator) {
                 auto id = GeneratorId(i);
                 auto record_kind = detail::record_kind(backend.container().generators()[i].kind);
@@ -531,6 +531,47 @@ struct Reader::Impl {
                                       clock ? std::optional(GeneratorId(*clock)) : std::nullopt});
             }
         }
+        if (has_details)
+            materialize_nodes();
+    }
+
+    void materialize_nodes() {
+        std::call_once(nodes_ready, [&] {
+            auto declarations = backend.nodes();
+            for (std::uint32_t i = 0; i < declarations.size(); ++i) {
+                const auto& node = declarations[i];
+                auto kind = node.kind == detail::wire::Node::scope        ? NodeKind::scope
+                            : node.kind == detail::wire::Node::generator  ? NodeKind::generator
+                            : node.kind == detail::wire::Node::enum_table ? NodeKind::enum_table
+                                                                          : NodeKind::signal;
+                nodes.push_back(
+                    {NodeId(i),
+                     kind,
+                     StringId(node.name),
+                     node.parent == detail::wire::none ? std::nullopt
+                                                       : std::optional(ScopeId(node.parent)),
+                     node.signal == detail::wire::none ? std::nullopt
+                                                       : std::optional(SignalId(node.signal)),
+                     node.alias,
+                     detail::decode_attributes(node.attributes()),
+                     {},
+                     {},
+                     {},
+                     {}});
+                auto& declared = nodes.back();
+                if (node.kind == detail::wire::Node::scope) {
+                    declared.scope_kind = static_cast<ScopeKind>(node.type);
+                    declared.component = StringId(node.aux);
+                } else if (node.kind == detail::wire::Node::variable) {
+                    declared.variable =
+                        VariableDeclaration{static_cast<VariableType>(node.type),
+                                            static_cast<VariableDirection>(node.direction)};
+                } else if (node.kind == detail::wire::Node::enum_table) {
+                    for (const auto& [name, value] : node.entries())
+                        declared.enum_entries.push_back({StringId(name), StringId(value)});
+                }
+            }
+        });
     }
 
     template <class T> Record retain(const T& ref) const {
@@ -563,6 +604,7 @@ const vtr::Metadata& Reader::metadata() const noexcept {
 }
 
 std::span<const Node> Reader::nodes() const noexcept {
+    impl_->materialize_nodes();
     return impl_->nodes;
 }
 
@@ -665,8 +707,12 @@ void Reader::transactions(TransactionQuery query,
         }
         selected.begin = query.time.first;
         selected.end = query.time.last;
-        impl_->backend.transactions(
-            selected, [&](const auto& tx) { return visit(impl_->retain(tx)) == Flow::next; });
+        std::shared_ptr<detail::SmallRecord> reusable;
+        impl_->backend.transactions(selected, [&](const auto& tx) {
+            Record record(detail::record_storage(tx, impl_->schema, impl_->backend.container(), {},
+                                                 &reusable));
+            return visit(record) == Flow::next;
+        });
     });
 }
 

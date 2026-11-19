@@ -50,7 +50,7 @@ impl DictTable {
 }
 
 #[inline]
-fn load_le(e: &[u8]) -> u64 {
+pub(crate) fn load_le(e: &[u8]) -> u64 {
     let mut b = [0u8; 8];
     b[..e.len()].copy_from_slice(e);
     u64::from_le_bytes(b)

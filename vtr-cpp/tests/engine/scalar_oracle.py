@@ -20,11 +20,29 @@ for codec in range(3):
         page=Cursor(raw);assert page.fixed(1)==2 and page.fixed(4)==23
         n=page.fixed(4);assert n==b[0] and b[1]==0
         columns=[]
-        for _ in range(9):
-            width=page.fixed(1);assert width<=8
-            planes=page.take(width*n)
-            values=[sum(planes[byte*n+i]<<(8*byte) for byte in range(width)) for i in range(n)]
-            assert width==max(values).bit_length()//8+(max(values).bit_length()%8!=0)
+        for column in range(9):
+            descriptor = page.fixed(1)
+            relative = column >= 6 and descriptor & 16
+            width = descriptor ^ (16 if relative else 0)
+            if column >= 6 and descriptor in (9, 10, 11):
+                bits = 1 << (descriptor - 9)
+                data = page.take((bits * n + 7) // 8)
+                values = [(data[bits*i//8] >> (bits*i%8)) & ((1 << bits)-1) for i in range(n)]
+            else:
+                assert width <= 8
+                planes=page.take(width*n)
+                values=[sum(planes[byte*n+i]<<(8*byte) for byte in range(width)) for i in range(n)]
+                assert width==max(values).bit_length()//8+(max(values).bit_length()%8!=0)
+            if column == 0:
+                from itertools import accumulate
+                values = list(accumulate(values))
+            elif column == 2:
+                for i in range(1, n):
+                    delta = (values[i] >> 1) ^ -(values[i] & 1)
+                    values[i] = (values[i-1] + delta) % 2**64
+            elif relative:
+                values = [(owner + ((value >> 1) ^ -(value & 1))) % 2**64
+                          for owner, value in zip(columns[0], values)]
             columns.append(values)
         page.done()
         for row in zip(*columns):

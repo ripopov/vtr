@@ -14,28 +14,37 @@ namespace vtr::detail::wire::detail {
 Bytes compress(View raw, Codec codec, int level) {
     require(raw.size() < (1u << 30), "compression block exceeds format limit",
             ErrorCode::invalid_argument);
-    Bytes packed;
-    if (codec == Codec::lz4 && !raw.empty()) {
-        packed.resize(LZ4_compressBound(static_cast<int>(raw.size())));
-        auto size = LZ4_compress_default(
-            reinterpret_cast<const char*>(raw.data()), reinterpret_cast<char*>(packed.data()),
-            static_cast<int>(raw.size()), static_cast<int>(packed.size()));
-        require(size > 0, "LZ4 compression failed", ErrorCode::encoding);
-        packed.resize(size);
-    } else if (codec == Codec::zstd && !raw.empty()) {
-        packed.resize(ZSTD_compressBound(raw.size()));
-        auto size = ZSTD_compress(packed.data(), packed.size(), raw.data(), raw.size(), level);
-        require(!ZSTD_isError(size), "Zstandard compression failed", ErrorCode::encoding);
-        packed.resize(size);
-    }
-    if (codec == Codec::stored || raw.empty() || packed.size() >= raw.size()) {
-        codec = Codec::stored;
-    }
+    const auto capacity = codec == Codec::lz4
+                              ? std::size_t(LZ4_compressBound(static_cast<int>(raw.size())))
+                          : codec == Codec::zstd ? ZSTD_compressBound(raw.size())
+                                                 : raw.size();
     Bytes out;
-    out.reserve(11 + (codec == Codec::stored ? raw.size() : packed.size()));
+    out.reserve(11 + capacity);
     out.push_back(static_cast<std::uint8_t>(codec));
     put(out, raw.size());
-    append(out, codec == Codec::stored ? raw : View(packed));
+    const auto header = out.size();
+    if (codec != Codec::stored && !raw.empty()) {
+        out.resize(header + capacity);
+        auto* destination = out.data() + header;
+        std::size_t size;
+        if (codec == Codec::lz4) {
+            auto written = LZ4_compress_default(
+                reinterpret_cast<const char*>(raw.data()), reinterpret_cast<char*>(destination),
+                static_cast<int>(raw.size()), static_cast<int>(capacity));
+            require(written > 0, "LZ4 compression failed", ErrorCode::encoding);
+            size = written;
+        } else {
+            size = ZSTD_compress(destination, capacity, raw.data(), raw.size(), level);
+            require(!ZSTD_isError(size), "Zstandard compression failed", ErrorCode::encoding);
+        }
+        if (size < raw.size()) {
+            out.resize(header + size);
+            return out;
+        }
+    }
+    out.resize(header);
+    out.front() = static_cast<std::uint8_t>(Codec::stored);
+    append(out, raw);
     return out;
 }
 

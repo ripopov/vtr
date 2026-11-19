@@ -299,7 +299,7 @@ void Reader::transactions(TransactionQuery query,
                 return running;
             },
             [&](std::uint32_t page_index, const TransactionPage& page) -> std::optional<Bytes> {
-                if (!query.generator || view.generators().size() == 1)
+                if (!impl_->options.selection_index_bytes || view.generators().size() == 1)
                     return view.read_page(page);
                 const ReadCache<std::vector<GeneratorId>>::Key key{section.block_number,
                                                                    page_index};
@@ -308,8 +308,11 @@ void Reader::transactions(TransactionQuery query,
                     return {};
                 auto raw = view.read_page(page);
                 if (!cached) {
-                    auto ids = std::make_shared<const std::vector<GeneratorId>>(
-                        view.page_generators(raw, page));
+                    auto present = view.page_generators(raw, page);
+                    if (!present)
+                        return raw;
+                    auto ids =
+                        std::make_shared<const std::vector<GeneratorId>>(std::move(*present));
                     const bool selected =
                         std::binary_search(ids->begin(), ids->end(), *query.generator);
                     // Reserve room for cache nodes and shared-vector bookkeeping.
@@ -647,7 +650,7 @@ std::optional<std::uint64_t> Reader::cycle_at(GeneratorId gen, Timestamp time) c
 
 std::optional<GeneratorId> Reader::clock_for(GeneratorId source) const {
     impl_->file.generators()[source];
-    for (const auto& attr : nodes()[source].attrs) {
+    for (const auto& attr : nodes()[source].attributes()) {
         if (string(attr.key) == "vtr.clock") {
             const auto& value = impl_->file.waveform().resolve_value(attr.value);
             require(value.tag == Tag::u32, "clock association must be a u32 generator ID");
@@ -697,7 +700,7 @@ ValidationReport Reader::validate() const {
         label_attrs(types().attributes(id), native);
     for (std::size_t i = 0; i < nodes().size(); ++i) {
         const auto& node = nodes()[i];
-        label_attrs(node.attrs, native);
+        label_attrs(node.attributes(), native);
         if (node.kind != vtr::detail::wire::Node::generator) {
             continue;
         }
@@ -707,7 +710,7 @@ ValidationReport Reader::validate() const {
                 require(field.type == 12 || field.type == 13, "invalid payload label datatype");
             }
         }
-        for (const auto& attr : node.attrs) {
+        for (const auto& attr : node.attributes()) {
             auto key = string(attr.key);
             if (key == "vtr.clock") {
                 const auto& value = native.resolve_value(attr.value);

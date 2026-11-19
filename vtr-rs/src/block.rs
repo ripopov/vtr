@@ -12,6 +12,7 @@ use crate::{
     xform::{self, Xform},
 };
 
+pub(crate) const IMPLICIT_TICK_LIMIT: u32 = 1 << 20;
 pub const HEADER_LEN: usize = 40;
 pub const INDEX_ENTRY_LEN: usize = 16;
 pub const NO_BLOCK: u32 = u32::MAX;
@@ -52,6 +53,18 @@ impl BlockHeader {
         }
         Ok(h)
     }
+    pub(crate) fn implicit_times(&self) -> Result<Option<Vec<u64>>> {
+        if self.tt_len != 0 {
+            return Ok(None);
+        }
+        if !(1..=IMPLICIT_TICK_LIMIT).contains(&self.n_times)
+            || self.end_time.checked_sub(self.start_time) != Some(u64::from(self.n_times - 1))
+        {
+            return Err(Error::Corrupt("invalid implicit time axis"));
+        }
+        Ok(Some((self.start_time..=self.end_time).collect()))
+    }
+
     #[must_use]
     pub fn index_off(&self) -> usize {
         HEADER_LEN + self.tt_len as usize
@@ -67,16 +80,53 @@ impl BlockHeader {
 }
 
 pub fn decode_time_table(p: &[u8], h: &BlockHeader, d: &mut Decompressor) -> Result<Vec<u64>> {
+    if let Some(times) = h.implicit_times()? {
+        return Ok(times);
+    }
     let blob = &p[HEADER_LEN..h.index_off()];
     let raw = d.decompress(blob)?;
-    let mut r = Reader::new(&raw);
-    let mut out = Vec::with_capacity(h.n_times as usize);
-    let mut t = 0u64;
-    for _ in 0..h.n_times {
-        t = t.wrapping_add(r.u64()?);
-        out.push(t);
+    h.explicit_times(&raw)
+}
+
+impl BlockHeader {
+    pub(crate) fn explicit_times(&self, raw: &[u8]) -> Result<Vec<u64>> {
+        let mut r = Reader::new(raw);
+        let first = r.u64()?;
+        if first != self.start_time || self.n_times == 0 || self.end_time < first {
+            return Err(Error::Corrupt("invalid wave time bounds"));
+        }
+        let mut prefix = 1;
+        if r.buf.get(r.pos) == Some(&0) {
+            r.u8()?;
+            prefix = r.u32()?;
+            if !(2..=IMPLICIT_TICK_LIMIT).contains(&prefix)
+                || prefix >= self.n_times
+                || u64::from(prefix - 1) > self.end_time - first
+            {
+                return Err(Error::Corrupt("invalid consecutive tick prefix"));
+            }
+        }
+        if (self.n_times - prefix) as usize > raw.len() - r.pos {
+            return Err(Error::Corrupt("invalid wave time count"));
+        }
+        let mut out = Vec::with_capacity(self.n_times as usize);
+        let mut time = first + u64::from(prefix - 1);
+        out.extend(first..=time);
+        for _ in prefix..self.n_times {
+            let delta = r.u64()?;
+            if delta == 0 {
+                return Err(Error::Corrupt("duplicate wave timestamp"));
+            }
+            time = time
+                .checked_add(delta)
+                .ok_or(Error::Corrupt("wave time overflow"))?;
+            out.push(time);
+        }
+        if r.pos != raw.len() || time != self.end_time {
+            return Err(Error::Corrupt("wave time table bounds disagree"));
+        }
+        Ok(out)
     }
-    Ok(out)
 }
 
 #[must_use]
@@ -272,6 +322,10 @@ pub fn untransform_column(
     if x == Xform::None || col.is_empty() || matches!(kind, SignalKind::Bits { width: 1, .. }) {
         return Ok(());
     }
+    if col[0] == 0 {
+        RegularWords::parse(col, kind)?;
+        return Ok(());
+    }
     let (_, val, width) = split_column(col, kind)?;
     let Some(width) = width else { return Ok(()) };
     let start = col.len() - val.len();
@@ -291,6 +345,95 @@ pub fn untransform_column(
     Ok(())
 }
 
+pub(crate) struct PeriodicBit {
+    pub first: u32,
+    pub step: u32,
+    pub count: u32,
+    pub code: u8,
+}
+
+impl PeriodicBit {
+    pub fn parse(col: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(&col[1..]);
+        let count = r.u32()?;
+        let entry = r.u64()?;
+        let first =
+            u32::try_from(entry >> 5).map_err(|_| Error::Corrupt("invalid periodic bit start"))?;
+        let step = r.u32()?;
+        if r.pos != r.buf.len()
+            || !(2..=IMPLICIT_TICK_LIMIT).contains(&count)
+            || !matches!(entry & 31, 1 | 3)
+            || step == 0
+            || step > (u32::MAX - first) / (count - 1)
+        {
+            return Err(Error::Corrupt("invalid periodic bit column"));
+        }
+        Ok(Self {
+            first,
+            step,
+            count,
+            code: ((entry >> 1) & 1) as u8,
+        })
+    }
+}
+
+pub(crate) struct RegularWords<'a> {
+    pub count: u32,
+    pub first: u32,
+    pub stride: u32,
+    pub mode: u8,
+    pub bytes: &'a [u8],
+}
+
+impl<'a> RegularWords<'a> {
+    pub fn parse(col: &'a [u8], kind: SignalKind) -> Result<Self> {
+        if !matches!(
+            kind,
+            SignalKind::Bits {
+                width: 2..=64,
+                states: 2
+            }
+        ) {
+            return Err(Error::Corrupt("invalid regular word type"));
+        }
+        let mut r = Reader::new(&col[1..]);
+        let count = r.u32()?;
+        let first = r.u32()?;
+        let stride = r.u32()?;
+        let mode = r.u8()?;
+        if !(2..=IMPLICIT_TICK_LIMIT).contains(&count)
+            || stride == 0
+            || stride > (u32::MAX - first) / (count - 1)
+            || mode > 1
+        {
+            return Err(Error::Corrupt("invalid regular word column"));
+        }
+        let bytes = &r.buf[r.pos..];
+        if mode == 0 && bytes.len() != count as usize * kind.packed_len().unwrap() {
+            return Err(Error::Corrupt("invalid regular word length"));
+        }
+        Ok(Self {
+            count,
+            first,
+            stride,
+            mode,
+            bytes,
+        })
+    }
+}
+
+pub(crate) fn distinct_tick_bound(col: &[u8], kind: SignalKind, ticks: u32) -> Result<u64> {
+    // Ordinary columns have at least one header byte per sample.
+    if col.first() != Some(&0) {
+        return Ok(u64::from(ticks).min(col.len() as u64));
+    }
+    let count = match kind {
+        SignalKind::Bits { width: 1, .. } => PeriodicBit::parse(col)?.count,
+        _ => RegularWords::parse(col, kind)?.count,
+    };
+    Ok(u64::from(count.min(ticks)))
+}
+
 pub fn for_each_tidx(
     col: &[u8],
     kind: SignalKind,
@@ -300,8 +443,22 @@ pub fn for_each_tidx(
         return Ok(());
     }
     let (hdr, one_bit, shift) = if let SignalKind::Bits { width: 1, .. } = kind {
+        if col[0] == 0 {
+            let run = PeriodicBit::parse(col)?;
+            for n in 0..run.count {
+                f(run.first + n * run.step)?;
+            }
+            return Ok(());
+        }
         (col, true, 0)
     } else {
+        if col[0] == 0 {
+            let words = RegularWords::parse(col, kind)?;
+            for n in 0..words.count {
+                f(words.first + n * words.stride)?;
+            }
+            return Ok(());
+        }
         let mut r = Reader::new(col);
         let hlen = (r.u64()? >> 2) as usize;
         if r.pos + hlen > col.len() {

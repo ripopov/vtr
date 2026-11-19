@@ -112,7 +112,9 @@ class TransactionBlockView {
 
     using PageLoader = std::function<std::optional<Bytes>(std::uint32_t, const TransactionPage&)>;
     Bytes read_page(const TransactionPage& page) const;
-    std::vector<GeneratorId> page_generators(View raw, const TransactionPage& page) const;
+    // Dense pages need no selection index. Sparse pages return their sorted generator IDs.
+    std::optional<std::vector<GeneratorId>> page_generators(View raw,
+                                                            const TransactionPage& page) const;
     void transactions(TransactionQuery query, const std::function<bool(const Transaction&)>& visit,
                       const PageLoader& load_page = {}) const;
     // Sorted IDs exclude unrelated pages before decompression and payload decoding.
@@ -152,6 +154,7 @@ class TransactionBlockView {
     std::size_t value_count_ = 0;
     std::size_t max_payload_bytes_;
     TransactionBounds bounds_;
+    std::optional<TypeId> common_scalar_type_;
     std::vector<GeneratorId> generator_ids_;
     std::vector<TransactionPage> pages_;
 };

@@ -63,8 +63,9 @@ int main(int argc, char** argv) {
             }
         }
         std::vector<const Transaction*> pointers{&rows[0], &rows[1]};
-        auto raw =
-            scalar_page::encode(types, type, pointers, [](auto g) { return g == 4 ? 0 : 1; });
+        std::vector<std::uint64_t> values;
+        auto raw = scalar_page::encode(
+            types, type, pointers, [](auto g) { return g == 4 ? 0 : 1; }, values);
         const std::array<GeneratorId, 2> ids{4, 9};
         const auto valid_block =
             encode_transaction_block(8, types, generators, std::span(rows).first(2), {},
@@ -104,7 +105,7 @@ int main(int argc, char** argv) {
         }
         auto decode = [&](View bytes, std::size_t count = 2, std::size_t limit = 64 << 20) {
             return scalar_page::decode(bytes, types, generators, ids, count, limit,
-                                       [](const auto&) { return true; });
+                                       [](const auto&, bool) { return true; });
         };
         check(decode(raw));
         for (std::size_t n = 0; n < raw.size(); ++n) {

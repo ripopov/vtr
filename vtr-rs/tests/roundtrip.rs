@@ -384,3 +384,103 @@ fn dynamic_aliases_cross_groups_and_runs_without_reusing_sample_hash_collisions(
         }
     }
 }
+
+#[test]
+fn clock_window_and_point_queries_preserve_the_phase_across_an_idle_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clock.vtr");
+    let mut writer = Writer::create_with(&path, WriterOptions::default()).unwrap();
+    let clock = writer
+        .signal(
+            SourceOptions::new("clk", None),
+            SignalKind::Bits {
+                width: 1,
+                states: 2,
+            },
+            VarType::Wire,
+            Direction::Implicit,
+        )
+        .unwrap();
+    for cycle in 0..80 {
+        let time = 100 + cycle * 3 + if cycle >= 40 { 50 } else { 0 };
+        writer.advance_time(time).unwrap();
+        writer.emit_u64(clock, cycle % 2).unwrap();
+    }
+    writer.close().unwrap();
+    let reader = Reader::open(path).unwrap();
+    reader.validate().unwrap();
+    let mut edges = Vec::new();
+    reader
+        .changes(
+            Some(clock),
+            TimeWindow {
+                first: 215,
+                last: 275,
+            },
+            |time, _, value| {
+                edges.push((time, value.as_u64().unwrap()));
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(edges, [(217, 1), (270, 0), (273, 1)]);
+    assert_eq!(
+        reader.value_at(clock, 269).unwrap().borrow().as_u64(),
+        Some(1)
+    );
+}
+
+#[test]
+fn regularly_sampled_wrapping_counters_stay_compact_and_read_back_exactly() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("counters.vtr");
+    let mut writer = Writer::create(&path).unwrap();
+    let counters = [(13, 8180u64, 3u64), (16, 17, 65535), (64, u64::MAX - 20, 7)];
+    let signals: Vec<_> = counters
+        .iter()
+        .enumerate()
+        .map(|(i, &(width, _, _))| {
+            writer
+                .signal(
+                    SourceOptions::new(format!("counter{i}"), None),
+                    SignalKind::Bits { width, states: 2 },
+                    VarType::Wire,
+                    Direction::Output,
+                )
+                .unwrap()
+        })
+        .collect();
+    let value = |tick: u64, width, initial: u64, step: u64| {
+        initial.wrapping_add(tick.wrapping_mul(step)) & (u64::MAX >> (64u32 - width))
+    };
+    for tick in 0..32_768 {
+        writer.advance_time(tick).unwrap();
+        for (&signal, &(width, initial, step)) in signals.iter().zip(&counters) {
+            writer
+                .emit_u64(signal, value(tick, width, initial, step))
+                .unwrap();
+        }
+    }
+    writer.close().unwrap();
+    assert!(path.metadata().unwrap().len() < 8192);
+    let reader = Reader::open(&path).unwrap();
+    for (&signal, &(width, initial, step)) in signals.iter().zip(&counters) {
+        let mut seen = 0;
+        reader
+            .changes(
+                Some(signal),
+                TimeWindow {
+                    first: 0,
+                    last: 32_767,
+                },
+                |time, _, observed| {
+                    assert_eq!(time, seen);
+                    assert_eq!(observed.as_u64(), Some(value(time, width, initial, step)));
+                    seen += 1;
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(seen, 32_768);
+    }
+}

@@ -173,18 +173,44 @@ class Columns:
         assert self.next_text == len(self.dictionary)
 
 
+def fixed_size(types, id):
+    kind, *fields = types[id]
+    if kind == "scalar":
+        return {0: 0, 1: 1, 21: 16, 22: 16, **WIDTHS}.get(fields[0])
+    if kind == "enum":
+        return fixed_size(types, fields[1])
+    if kind == "array":
+        size = fixed_size(types, fields[1])
+        return size * fields[2] if size is not None else None
+    if kind == "struct":
+        sizes = [fixed_size(types, field) for _, field in fields[1]]
+        return sum(sizes) if None not in sizes else None
+    return None
+
+
 def decode(types, id, source):
+    if isinstance(source, Columns):
+        size = fixed_size(types, id)
+        if size is not None:
+            row = Row(source.misc.take(size))
+            value = decode_fields(types, id, row)
+            row.done()
+            return value
+    return decode_fields(types, id, source)
+
+
+def decode_fields(types, id, source):
     item = types[id]
     kind = item[0]
     if kind == "scalar":
         return source.scalar(item[1])
     if kind == "struct":
-        return {key: decode(types, field_type, source) for key, field_type in item[2]}
+        return {key: decode_fields(types, field_type, source) for key, field_type in item[2]}
     if kind in ("array", "sequence"):
         count = item[3] if kind == "array" else source.count()
-        return [decode(types, item[2], source) for _ in range(count)]
+        return [decode_fields(types, item[2], source) for _ in range(count)]
     if kind == "enum":
-        value = decode(types, item[2], source)
+        value = decode_fields(types, item[2], source)
         literal = next((label for bits, label in item[3] if bits == value % (1 << 64)), None)
         return {"value": value, "literal": literal}
     raise AssertionError(kind)

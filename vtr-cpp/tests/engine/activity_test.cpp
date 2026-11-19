@@ -65,6 +65,17 @@ void identity(const fs::path& dir) {
         ContainerReader trace(path);
         fingerprints[i] = *trace.waveform().fingerprint();
         check(trace.waveform().trace_id() == recordings[i], "writer/reader identity mismatch");
+        if (i == 0) {
+            auto bytes = read(path);
+            auto directory = d::load<std::uint64_t>(View(bytes).last(24));
+            set_u32(bytes, directory + 16, 0);
+            auto copy = dir / "omitted-directory-checksum.vtr";
+            write(copy, bytes);
+            ContainerReader reopened(copy, true);
+            check(reopened.waveform().fingerprint() == fingerprints[i] &&
+                      reopened.waveform().value_at(0, 1) == Bytes{1},
+                  "omitted directory checksum changed recording identity or signal data");
+        }
         auto index = ActivityIndex::build(trace);
         check(index.active(0, 0).empty(), "initial values counted as changes");
         check(index.active(1, 1) == std::vector<vtr::detail::wire::Id>{i},
