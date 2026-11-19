@@ -9,6 +9,7 @@ use crate::{
     hierarchy::SignalKind,
     signal::{SignalValue, packed_len},
     varint::Reader,
+    wire::Cursor,
     xform::{self, Xform},
 };
 
@@ -32,27 +33,29 @@ pub struct BlockHeader {
 }
 
 impl BlockHeader {
-    pub fn parse(p: &[u8]) -> Result<BlockHeader> {
-        if p.len() < HEADER_LEN {
-            return Err(Error::Corrupt("signal block header truncated"));
-        }
-        let u64_at = |o: usize| u64::from_le_bytes(p[o..o + 8].try_into().unwrap());
-        let u32_at = |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap());
-        let h = BlockHeader {
-            start_time: u64_at(0),
-            end_time: u64_at(8),
-            n_times: u32_at(16),
-            n_signals: u32_at(20),
-            group_size: u32_at(24),
-            n_dirty: u32_at(28),
-            n_groups: u32_at(32),
-            tt_len: u32_at(36),
+    pub fn parse(payload: &[u8]) -> Result<Self> {
+        let mut cursor = Cursor::new(payload);
+        let header = BlockHeader {
+            start_time: cursor.u64()?,
+            end_time: cursor.u64()?,
+            n_times: cursor.u32()?,
+            n_signals: cursor.u32()?,
+            group_size: cursor.u32()?,
+            n_dirty: cursor.u32()?,
+            n_groups: cursor.u32()?,
+            tt_len: cursor.u32()?,
         };
-        if h.data_off() > p.len() {
-            return Err(Error::Corrupt("signal block index truncated"));
+        let size = (header.tt_len as usize)
+            .checked_add(HEADER_LEN)
+            .and_then(|n| n.checked_add((header.n_dirty as usize).checked_mul(INDEX_ENTRY_LEN)?))
+            .and_then(|n| n.checked_add((header.n_groups as usize).checked_mul(4)?))
+            .ok_or_else(|| Error::corrupt("signal block index size overflow"))?;
+        if size > payload.len() {
+            return Err(Error::Corrupt("signal block index exceeds section"));
         }
-        Ok(h)
+        Ok(header)
     }
+
     pub(crate) fn implicit_times(&self) -> Result<Option<Vec<u64>>> {
         if self.tt_len != 0 {
             return Ok(None);
@@ -84,7 +87,8 @@ pub fn decode_time_table(p: &[u8], h: &BlockHeader, d: &mut Decompressor) -> Res
         return Ok(times);
     }
     let blob = &p[HEADER_LEN..h.index_off()];
-    let raw = d.decompress(blob)?;
+    let mut raw = Vec::new();
+    crate::wire::decompress_blob(blob, None, d, &mut raw)?;
     h.explicit_times(&raw)
 }
 
@@ -187,104 +191,134 @@ pub fn group_container<'a>(p: &'a [u8], h: &BlockHeader, clen: u32, off: u64) ->
     Ok(&p[s..e])
 }
 
-pub struct GroupView<'a> {
-    pub first_sig: u32,
-    pub n_sigs: usize,
-    pub runs: Vec<Run<'a>>,
-    pub aliases: Vec<(u32, u32)>,
+pub(crate) struct Run<'a> {
+    pub(crate) first: u32,
+    pub(crate) count: u32,
+    pub(crate) transform: Xform,
+    pub(crate) blob: &'a [u8],
+}
+pub(crate) struct Group<'a> {
+    pub(crate) first: u32,
+    pub(crate) count: u32,
+    pub(crate) aliases: Vec<(u32, u32)>,
+    pub(crate) frames: &'a [u8],
+    pub(crate) runs: Vec<Run<'a>>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Run<'a> {
-    pub first_local: u32,
-    pub count: u32,
-    pub blob: &'a [u8],
-}
-
-impl<'a> GroupView<'a> {
-    pub fn parse(
-        container: &'a [u8],
-        first_sig: u32,
+impl<'a> Group<'a> {
+    pub(crate) fn parse(
+        data: &'a [u8],
+        header: &BlockHeader,
+        id: u32,
         kinds: &[SignalKind],
-    ) -> Result<GroupView<'a>> {
-        let mut r = Reader::new(container);
-        let n = r.usize()?;
-        if first_sig as usize + n > kinds.len() {
-            return Err(Error::Corrupt("group exceeds signal table"));
+    ) -> Result<Self> {
+        let mut cursor = Cursor::new(data);
+        let first = id
+            .checked_mul(header.group_size)
+            .ok_or_else(|| Error::corrupt("wave group index overflow"))?;
+        let count = cursor.id()?;
+        if count == 0 || count != header.group_size.min(header.n_signals - first) {
+            return Err(Error::Corrupt("invalid wave group signal count"));
         }
-        let n_alias = r.usize()?;
-        if n_alias > n {
-            return Err(Error::Corrupt("too many aliases"));
+        let alias_count = cursor.id()?;
+        if alias_count > count || alias_count as usize > cursor.remaining() / 2 {
+            return Err(Error::Corrupt("invalid wave alias count"));
         }
-        let mut aliases = Vec::with_capacity(n_alias);
-        for _ in 0..n_alias {
-            let local = r.u32()?;
-            let target = r.u32()?;
-            if local as usize >= n || target as usize >= kinds.len() {
-                return Err(Error::Corrupt("alias out of range"));
+        let mut aliases = Vec::with_capacity(alias_count as usize);
+        let mut previous = None;
+        for _ in 0..alias_count {
+            let local = cursor.id()?;
+            let target = cursor.id()?;
+            if local >= count
+                || previous.is_some_and(|old| old >= local)
+                || target >= first + local
+                || kinds[target as usize] != kinds[(first + local) as usize]
+            {
+                return Err(Error::Corrupt("invalid wave alias"));
             }
-            aliases.push((first_sig + local, target));
+            previous = Some(local);
+            aliases.push((first + local, target));
         }
-        r.blob()?;
-        let n_runs = r.usize()?;
-        if n_runs > n {
-            return Err(Error::Corrupt("too many runs"));
+        let frames = cursor.blob()?;
+        let run_count = cursor.id()?;
+        if run_count > count || run_count as usize > cursor.remaining() / 3 {
+            return Err(Error::Corrupt("invalid wave run count"));
         }
-        let mut sizes = Vec::with_capacity(n_runs);
-        for _ in 0..n_runs {
-            let rn = r.u32()?;
-            Xform::from_u8(r.u8()?).ok_or_else(|| Error::corrupt("unknown value transform"))?;
-            let clen = r.usize()?;
-            sizes.push((rn, clen));
+        let mut entries = Vec::with_capacity(run_count as usize);
+        let mut signal = first;
+        for _ in 0..run_count {
+            let size = cursor.id()?;
+            let transform = Xform::from_u8(cursor.byte()?)
+                .ok_or_else(|| Error::corrupt("unknown wave transform"))?;
+            let length = usize::try_from(cursor.var()?)
+                .map_err(|_| Error::Corrupt("wave run size exceeds usize"))?;
+            if size == 0 || size > first + count - signal {
+                return Err(Error::Corrupt("invalid wave run range"));
+            }
+            entries.push((signal, size, transform, length));
+            signal += size;
         }
-        let mut runs = Vec::with_capacity(n_runs);
-        let mut local = 0u32;
-        for (rn, clen) in sizes {
-            let blob = r.bytes(clen)?;
+        if signal != first + count {
+            return Err(Error::Corrupt("wave runs do not cover group"));
+        }
+        let mut runs = Vec::with_capacity(run_count as usize);
+        for (first, count, transform, length) in entries {
             runs.push(Run {
-                first_local: local,
-                count: rn,
-                blob,
+                first,
+                count,
+                transform,
+                blob: cursor.take(length)?,
             });
-            local += rn;
         }
-        if local as usize != n {
-            return Err(Error::Corrupt("runs do not cover the group"));
-        }
-        Ok(GroupView {
-            first_sig,
-            n_sigs: n,
-            runs,
+        cursor.done()?;
+        Ok(Self {
+            first,
+            count,
             aliases,
+            frames,
+            runs,
         })
     }
 
-    pub fn decode_run(
+    pub(crate) fn alias(&self, signal: u32) -> Option<u32> {
+        self.aliases
+            .binary_search_by_key(&signal, |&(alias, _)| alias)
+            .ok()
+            .map(|index| self.aliases[index].1)
+    }
+}
+
+impl Run<'_> {
+    pub(crate) fn decode_columns(
         &self,
-        ri: usize,
-        d: &mut Decompressor,
+        decoder: &mut Decompressor,
         out: &mut Vec<u8>,
-    ) -> Result<Vec<(u32, u32)>> {
-        let Run {
-            count: rn, blob, ..
-        } = self.runs[ri];
-        out.clear();
-        d.decompress_into(blob, out)?;
-        let mut r = Reader::new(out);
-        let mut lens = Vec::with_capacity(rn as usize);
-        for _ in 0..rn {
-            lens.push(r.usize()?);
+    ) -> Result<Vec<std::ops::Range<usize>>> {
+        crate::wire::decompress_blob(self.blob, None, decoder, out)?;
+        let mut cursor = Cursor::new(out);
+        if self.count as usize > out.len() {
+            return Err(Error::Corrupt("wave run count exceeds data"));
         }
-        let mut pos = r.pos;
-        let mut cols = Vec::with_capacity(rn as usize);
-        for l in lens {
-            if pos + l > out.len() {
-                return Err(Error::Corrupt("column exceeds run"));
-            }
-            cols.push((pos as u32, (pos + l) as u32));
-            pos += l;
+        let mut ranges = Vec::with_capacity(self.count as usize);
+        let mut end = 0usize;
+        for _ in 0..self.count {
+            let length = usize::try_from(cursor.var()?)
+                .map_err(|_| Error::Corrupt("column size exceeds usize"))?;
+            let start = end;
+            end = start
+                .checked_add(length)
+                .ok_or(Error::Corrupt("column size overflow"))?;
+            ranges.push(start..end);
         }
-        Ok(cols)
+        if end != cursor.remaining() {
+            return Err(Error::Corrupt("wave columns do not cover run"));
+        }
+        let header = out.len() - end;
+        for range in &mut ranges {
+            range.start += header;
+            range.end += header;
+        }
+        Ok(ranges)
     }
 }
 
@@ -489,7 +523,10 @@ pub fn for_each_tidx(
         } else {
             x >> shift
         };
-        tidx = tidx.wrapping_add(dt as u32);
+        tidx = u32::try_from(dt)
+            .ok()
+            .and_then(|delta| tidx.checked_add(delta))
+            .ok_or(Error::Corrupt("wave time index overflow"))?;
         f(tidx)?;
     }
     Ok(())

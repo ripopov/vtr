@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use super::Reader;
 use crate::{
     Error, Result,
-    block::{self, BlockHeader},
+    block::{self, BlockHeader, Group, Run},
     declarations::{Declarations, Metadata},
     framing::{Container, Section},
     hierarchy::{SignalId, SignalKind},
@@ -86,29 +86,6 @@ pub(super) struct WaveBlock {
     pub header: BlockHeader,
 }
 
-fn parse_header(payload: &[u8]) -> Result<BlockHeader> {
-    let mut cursor = Cursor::new(payload);
-    let header = BlockHeader {
-        start_time: cursor.u64()?,
-        end_time: cursor.u64()?,
-        n_times: cursor.u32()?,
-        n_signals: cursor.u32()?,
-        group_size: cursor.u32()?,
-        n_dirty: cursor.u32()?,
-        n_groups: cursor.u32()?,
-        tt_len: cursor.u32()?,
-    };
-    let size = (header.tt_len as usize)
-        .checked_add(40)
-        .and_then(|n| n.checked_add((header.n_dirty as usize).checked_mul(16)?))
-        .and_then(|n| n.checked_add((header.n_groups as usize).checked_mul(4)?))
-        .ok_or_else(|| Error::corrupt("signal block index size overflow"))?;
-    if size > payload.len() {
-        return Err(Error::Corrupt("signal block index exceeds section"));
-    }
-    Ok(header)
-}
-
 pub(super) fn parse_blocks(
     container: &Container,
     declarations: &Declarations,
@@ -134,7 +111,7 @@ pub(super) fn parse_blocks(
             continue;
         }
         let payload = container.payload(section, false)?;
-        let header = parse_header(payload)?;
+        let header = BlockHeader::parse(payload)?;
         if header.start_time > header.end_time
             || header.n_times == 0
             || header.n_signals as usize > available_signals
@@ -187,20 +164,6 @@ pub(super) fn parse_blocks(
     Ok(waves)
 }
 
-struct Run<'a> {
-    first: u32,
-    count: u32,
-    transform: Xform,
-    blob: &'a [u8],
-}
-struct Group<'a> {
-    first: u32,
-    count: u32,
-    aliases: BTreeMap<u32, u32>,
-    frames: &'a [u8],
-    runs: Vec<Run<'a>>,
-}
-
 fn group<'a>(
     payload: &'a [u8],
     header: &BlockHeader,
@@ -210,102 +173,17 @@ fn group<'a>(
     let Some((length, offset)) = block::find_group(payload, header, id) else {
         return Ok(None);
     };
-    let mut cursor = Cursor::new(block::group_container(payload, header, length, offset)?);
-    let first = id
-        .checked_mul(header.group_size)
-        .ok_or_else(|| Error::corrupt("wave group index overflow"))?;
-    let count = cursor.id()?;
-    if count == 0 || count != header.group_size.min(header.n_signals - first) {
-        return Err(Error::Corrupt("invalid wave group signal count"));
-    }
-    let alias_count = cursor.id()?;
-    if alias_count > count || alias_count as usize > cursor.remaining() / 2 {
-        return Err(Error::Corrupt("invalid wave alias count"));
-    }
-    let mut aliases = BTreeMap::new();
-    let mut previous = None;
-    for _ in 0..alias_count {
-        let local = cursor.id()?;
-        let target = cursor.id()?;
-        if local >= count
-            || target >= header.n_signals
-            || previous.is_some_and(|old| old >= local)
-            || target == first + local
-            || kinds[target as usize] != kinds[(first + local) as usize]
-        {
-            return Err(Error::Corrupt("invalid wave alias"));
-        }
-        previous = Some(local);
-        aliases.insert(first + local, target);
-    }
-    let frames = cursor.blob()?;
-    let run_count = cursor.id()?;
-    if run_count > count || run_count as usize > cursor.remaining() / 3 {
-        return Err(Error::Corrupt("invalid wave run count"));
-    }
-    let mut entries = Vec::new();
-    let mut signal = first;
-    for _ in 0..run_count {
-        let size = cursor.id()?;
-        let transform = Xform::from_u8(cursor.byte()?)
-            .ok_or_else(|| Error::corrupt("unknown wave transform"))?;
-        let length = usize::try_from(cursor.var()?)
-            .map_err(|_| Error::Corrupt("wave run size exceeds usize"))?;
-        if size == 0 || size > first + count - signal {
-            return Err(Error::Corrupt("invalid wave run range"));
-        }
-        entries.push((signal, size, transform, length));
-        signal += size;
-    }
-    if signal != first + count {
-        return Err(Error::Corrupt("wave runs do not cover group"));
-    }
-    let mut runs = Vec::new();
-    for (first, count, transform, length) in entries {
-        runs.push(Run {
-            first,
-            count,
-            transform,
-            blob: cursor.take(length)?,
-        });
-    }
-    cursor.done()?;
-    Ok(Some(Group {
-        first,
-        count,
-        aliases,
-        frames,
-        runs,
-    }))
+    let data = block::group_container(payload, header, length, offset)?;
+    Ok(Some(Group::parse(data, header, id, kinds)?))
 }
 
 fn times(payload: &[u8], header: &BlockHeader) -> Result<Vec<u64>> {
-    if let Some(times) = header.implicit_times()? {
-        return Ok(times);
-    }
-    let raw = wire::decompress_any(&payload[40..header.index_off()])?;
-    header.explicit_times(&raw)
+    block::decode_time_table(payload, header, &mut crate::codec::Decompressor::new())
 }
 
 fn run_columns(run: &Run<'_>) -> Result<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
-    let raw = wire::decompress_any(run.blob)?;
-    let mut cursor = Cursor::new(&raw);
-    if run.count as usize > raw.len() {
-        return Err(Error::Corrupt("wave run count exceeds data"));
-    }
-    let mut lengths = Vec::new();
-    for _ in 0..run.count {
-        lengths.push(cursor.var()?);
-    }
-    let mut ranges = Vec::new();
-    for length in lengths {
-        let start = raw.len() - cursor.remaining();
-        cursor.take(
-            usize::try_from(length).map_err(|_| Error::Corrupt("column size exceeds usize"))?,
-        )?;
-        ranges.push(start..raw.len() - cursor.remaining());
-    }
-    cursor.done()?;
+    let mut raw = Vec::new();
+    let ranges = run.decode_columns(&mut crate::codec::Decompressor::new(), &mut raw)?;
     Ok((raw, ranges))
 }
 
@@ -687,7 +565,7 @@ impl Reader {
         else {
             return Ok(true);
         };
-        let target = owner.aliases.get(&signal.0).copied().unwrap_or(signal.0);
+        let target = owner.alias(signal.0).unwrap_or(signal.0);
         let owner = if target == signal.0 {
             owner
         } else {
@@ -698,7 +576,7 @@ impl Reader {
                 kinds,
             )?
             .ok_or_else(|| Error::corrupt("wave alias target group missing"))?;
-            if target_group.aliases.contains_key(&target) {
+            if target_group.alias(target).is_some() {
                 return Err(Error::Corrupt("wave alias target is aliased"));
             }
             target_group
@@ -773,7 +651,7 @@ impl Reader {
         let mut present = vec![false; wave.header.n_groups as usize];
         for group in &groups {
             present[(group.first / wave.header.group_size) as usize] = true;
-            for (&signal, &target) in &group.aliases {
+            for &(signal, target) in &group.aliases {
                 aliased[signal as usize] = true;
                 aliases.entry(target).or_default().push(signal);
             }

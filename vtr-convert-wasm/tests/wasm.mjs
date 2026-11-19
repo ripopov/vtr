@@ -58,8 +58,8 @@ try {
             const bytes = Buffer.from(converter.convert(compressed ? `${name}.gz` : name, compressed ? gzipSync(input) : input));
             assert.deepEqual(bytes.subarray(0, 16), native.subarray(0, 16));
             assert.notDeepEqual(bytes.subarray(16, 32), native.subarray(16, 32));
-            assert.equal(bytes.readUInt16LE(8), 3);
-            assert.equal(bytes.readUInt16LE(10), 5);
+            assert.equal(bytes.readUInt16LE(8), 4);
+            assert.equal(bytes.readUInt16LE(10), 0);
             const output = join(temporary, `${name}.wasm.vtr`);
             writeFileSync(output, bytes);
             // Native and WASM LZ4 encoders can produce different compressed bytes.

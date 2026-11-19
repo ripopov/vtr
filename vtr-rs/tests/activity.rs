@@ -104,6 +104,50 @@ fn recording(path: &std::path::Path, codec: Codec) -> Reader {
 }
 
 #[test]
+fn unclaimed_waveform_bytes_fail_both_signal_loading_and_index_building() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clock.vtr");
+    let mut options = WriterOptions::default();
+    options.encoding.compression.codec = Codec::None;
+    let mut writer = Writer::create_with(&path, options).unwrap();
+    let signal = writer
+        .signal(
+            SourceOptions::new("clock", None),
+            SignalKind::Bits {
+                width: 1,
+                states: 2,
+            },
+            VarType::Wire,
+            Direction::Output,
+        )
+        .unwrap();
+    writer.emit_u64(signal, 1).unwrap();
+    writer.close().unwrap();
+
+    let reader = Reader::open(&path).unwrap();
+    let wave = reader.sections().iter().find(|s| s.kind == 4).unwrap();
+    let mut bytes = std::fs::read(path).unwrap();
+    let start = wave.payload_offset() as usize;
+    let end = start + wave.length as usize;
+    // The stored run ends with a one-byte column length and an explicit high bit.
+    assert_eq!(&bytes[end - 2..end], &[1, 3]);
+    bytes[end - 2] = 0;
+    let crc = crc32fast::hash(&bytes[start..end]).to_le_bytes();
+    let checksum = wave.offset as usize + 16;
+    bytes[checksum..checksum + 4].copy_from_slice(&crc);
+
+    let damaged = Reader::from_bytes(bytes).unwrap();
+    assert!(matches!(
+        damaged.load_signal(signal),
+        Err(vtr::Error::Corrupt(_))
+    ));
+    assert!(matches!(
+        activity::build(&damaged, Vec::new(), &BuildOptions::default()),
+        Err(vtr::Error::Corrupt(_))
+    ));
+}
+
+#[test]
 fn dynamic_aliases_share_scanned_ranges_across_groups_under_a_small_budget() {
     let directory = tempfile::tempdir().unwrap();
     let mut options = WriterOptions {

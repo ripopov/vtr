@@ -60,29 +60,38 @@ pub(crate) fn decompress_with(
     expected: usize,
     decoder: &mut crate::codec::Decompressor,
 ) -> Result<Vec<u8>> {
-    let mut cursor = Cursor::new(data);
-    let codec = crate::Codec::from_u8(cursor.byte()?)?;
-    let size = cursor.var()?;
-    if size >= MAX_BLOCK_BYTES as u64 || size != expected as u64 {
-        return Err(Error::Corrupt("decompressed length exceeds bounds"));
-    }
-    if codec == crate::Codec::None && cursor.remaining() != expected {
-        return Err(Error::Corrupt("stored blob size mismatch"));
-    }
     let mut out = Vec::new();
-    let consumed = decoder.decompress_into(data, &mut out)?;
-    if consumed != data.len() || out.len() != expected {
-        return Err(Error::Corrupt("compressed blob size mismatch"));
-    }
+    decompress_blob(data, Some(expected), decoder, &mut out)?;
     Ok(out)
 }
 
-pub(crate) fn decompress_any(data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn decompress_blob(
+    data: &[u8],
+    expected: Option<usize>,
+    decoder: &mut crate::codec::Decompressor,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let mut cursor = Cursor::new(data);
-    cursor.byte()?;
-    let expected =
-        usize::try_from(cursor.var()?).map_err(|_| Error::Corrupt("blob length exceeds usize"))?;
-    decompress(data, expected)
+    let codec = crate::Codec::from_u8(cursor.byte()?)?;
+    let size = cursor.var()?;
+    if size >= MAX_BLOCK_BYTES as u64 || expected.is_some_and(|n| size != n as u64) {
+        return Err(Error::Corrupt("decompressed length exceeds bounds"));
+    }
+    if codec == crate::Codec::None && cursor.remaining() as u64 != size {
+        return Err(Error::Corrupt("stored blob size mismatch"));
+    }
+    out.clear();
+    let consumed = decoder.decompress_into(data, out)?;
+    if consumed != data.len() || out.len() as u64 != size {
+        return Err(Error::Corrupt("compressed blob size mismatch"));
+    }
+    Ok(())
+}
+
+pub(crate) fn decompress_any(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    decompress_blob(data, None, &mut crate::codec::Decompressor::new(), &mut out)?;
+    Ok(out)
 }
 
 #[derive(Clone, Copy)]

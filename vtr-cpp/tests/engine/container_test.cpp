@@ -503,7 +503,7 @@ int main(int argc, char** argv) {
         mixed_transactions(argv[1]);
         time_before_signals(argv[1]);
         declaration_order(argv[1]);
-        std::cout << "Validated version-3 container, shared datatypes, attribute widths, "
+        std::cout << "Validated container, shared datatypes, attribute widths, "
                      "waveform/event occurrence history, mixed sections, late generators, "
                      "directory/block maps, and truncation/CRC recovery\n";
     } catch (const std::exception& error) {

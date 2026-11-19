@@ -1,6 +1,7 @@
 #include "engine/activity.h"
 #include "engine/vtr.h"
 #include "format.h"
+#include "payload.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -206,6 +207,28 @@ void windows(const fs::path& dir) {
     rejects([&] { ActivityIndex::decode(trace, wrong_dir); });
 }
 
+void scalar_transactions(const fs::path& dir) {
+    const auto path = dir / "scalar-activity.vtr";
+    Writer writer(path);
+    const auto type = writer.bind<std::array<std::uint64_t, 3>>();
+    const auto generator = writer.add_generator(none, "dispatch", "TRANSACTION", type);
+    const auto payload = capture(std::array<std::uint64_t, 3>{1, 3, 9});
+    for (Timestamp start : {100, 20, 240}) {
+        writer.end(writer.begin(generator, start, payload), start + 5);
+    }
+    writer.close();
+
+    ContainerReader trace(path);
+    const auto saved = ActivityIndex::build(trace).encode(trace);
+    const auto index = ActivityIndex::decode(trace, saved);
+    for (Timestamp tick = 0; tick <= 250; ++tick) {
+        const bool active = (20 <= tick && tick <= 25) || (100 <= tick && tick <= 105) ||
+                            (240 <= tick && tick <= 245);
+        const auto expected = active ? std::vector{generator} : std::vector<GeneratorId>{};
+        check(index.active_generators(tick, tick) == expected, "incorrect dispatch activity");
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc != 2) {
@@ -214,6 +237,7 @@ int main(int argc, char** argv) {
         fs::create_directories(argv[1]);
         identity(argv[1]);
         windows(argv[1]);
+        scalar_transactions(argv[1]);
         std::cout << "activity identity/recovery/windows validated\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

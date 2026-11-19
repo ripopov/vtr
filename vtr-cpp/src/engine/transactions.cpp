@@ -936,26 +936,18 @@ void TransactionBlockView::activity(
             const auto& schema = types_[datatype];
             require(schema.unsigned_words && schema.fixed_size && *schema.fixed_size <= 2048,
                     "invalid activity scalar type");
-            std::array<View, 4> planes;
-            for (std::size_t col = 0; col < 6 + *types_[datatype].fixed_size / 8; ++col) {
-                auto descriptor = r.byte();
-                auto width = col >= 6 ? descriptor & ~16u : descriptor;
-                require(width <= 8, "invalid activity scalar width");
-                auto data = r.take(std::size_t(width) * count);
-                if (col < 4) {
-                    planes[col] = data;
-                }
+            std::array<scalar_page::Plane, 4> header;
+            for (std::size_t col = 0; col < 6 + *schema.fixed_size / 8; ++col) {
+                auto plane = scalar_page::read_plane(r, col, count);
+                if (col < header.size())
+                    header[col] = plane;
             }
             r.done();
-            auto value = [&](std::size_t col, std::size_t row) {
-                std::uint64_t result = 0;
-                for (std::size_t byte = 0; byte < planes[col].size() / count; ++byte) {
-                    result |= std::uint64_t(planes[col][byte * count + row]) << (byte * 8);
-                }
-                return result;
-            };
+            Timestamp begin = 0;
             for (std::size_t row = 0; row < count; ++row) {
-                auto generator = value(1, row), begin = value(2, row), length = value(3, row);
+                const auto generator = header[1].value(count, row);
+                begin = scalar_page::begin_time(row, begin, header[2].value(count, row));
+                const auto length = header[3].value(count, row);
                 require(generator < generator_ids_.size() && length <= UINT64_MAX - begin,
                         "invalid activity generator/time");
                 visit(generator_ids_[generator], begin, begin + length);
@@ -1039,32 +1031,18 @@ TransactionBlockView::page_generators(View raw, const TransactionPage& page) con
         auto count = cursor.fixed<std::uint32_t>();
         require(count && count == page.transactions && count <= raw.size(),
                 "invalid scalar page count");
-        View generators;
-        unsigned width = 0;
-        for (unsigned column = 0; column < 2; ++column) {
-            width = cursor.byte();
-            require(width <= 8, "invalid scalar column width");
-            require(!width || count <= cursor.data.size() / width, "scalar plane size overflow");
-            auto bytes = cursor.take(std::size_t(width) * count);
-            require(!width || std::any_of(bytes.end() - count, bytes.end(),
-                                          [](auto byte) { return byte != 0; }),
-                    "noncanonical scalar column width");
-            if (column == 1)
-                generators = bytes;
-        }
-        if (width <= 1) {
-            if (!width)
+        scalar_page::read_plane(cursor, 0, count);
+        const auto generators = scalar_page::read_plane(cursor, 1, count);
+        if (generators.width <= 1) {
+            if (!generators.width)
                 mark(0);
             else
-                for (auto local : generators)
+                for (auto local : generators.bytes)
                     if (mark(local))
                         return std::nullopt;
         } else {
             for (std::size_t row = 0; row < count; ++row) {
-                std::uint64_t local = 0;
-                for (unsigned byte = 0; byte < width; ++byte)
-                    local |= std::uint64_t(generators[std::size_t(byte) * count + row])
-                             << (byte * 8);
+                const auto local = generators.value(count, row);
                 if (mark(local))
                     return std::nullopt;
             }

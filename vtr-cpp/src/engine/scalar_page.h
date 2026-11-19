@@ -89,6 +89,68 @@ inline Bytes encode(const Types& types, TypeId type, std::span<const Transaction
     return out;
 }
 
+struct Plane {
+    View bytes;
+    unsigned width;
+    bool relative;
+
+    std::uint64_t value(std::size_t count, std::size_t row) const {
+        if (!width)
+            return 0;
+        if (width > 8) {
+            const auto log_bits = width - 9;
+            const auto bits = 1u << log_bits;
+            const auto index = row << log_bits;
+            return (bytes[index >> 3] >> (index & 7)) & ((1u << bits) - 1);
+        }
+        const auto* p = bytes.data() + row;
+        if (width == 1)
+            return *p;
+        std::uint64_t value = p[0] | std::uint64_t(p[count]) << 8;
+        for (unsigned byte = 2; byte < width; ++byte)
+            value |= std::uint64_t(p[byte * count]) << (byte * 8);
+        return value;
+    }
+
+    void unpack(std::span<std::uint64_t> out, std::size_t count, std::size_t start) const {
+        if (!width) {
+            std::fill(out.begin(), out.end(), 0);
+            return;
+        }
+        std::copy_n(bytes.data() + start, out.size(), out.begin());
+        for (unsigned byte = 1; byte < width; ++byte) {
+            auto plane = bytes.data() + byte * count + start;
+            for (std::size_t i = 0; i < out.size(); ++i)
+                out[i] |= std::uint64_t(plane[i]) << (byte * 8);
+        }
+    }
+};
+
+inline Plane read_plane(d::Cursor& in, std::size_t column, std::size_t count) {
+    auto descriptor = in.byte();
+    bool relative = column >= 6 && (descriptor & 16);
+    unsigned width = relative ? descriptor ^ 16 : descriptor;
+    if (column >= 6 && !relative && width >= 9 && width <= 11) {
+        const auto per_byte = 8u >> (width - 9);
+        auto data = in.take(count / per_byte + (count % per_byte != 0));
+        auto tail_bits = (count % per_byte) << (width - 9);
+        d::require((!tail_bits || !(data.back() >> tail_bits)) &&
+                       std::any_of(data.begin(), data.end(), [](auto b) { return b != 0; }),
+                   "invalid packed scalar column");
+        return {data, width, false};
+    }
+    d::require(width <= 8, "invalid scalar column width");
+    d::require(!width || count <= in.data.size() / width, "truncated scalar plane");
+    auto data = in.take(std::size_t(width) * count);
+    d::require(!width || std::any_of(data.end() - count, data.end(), [](auto b) { return b != 0; }),
+               "noncanonical scalar column width");
+    return {data, width, relative};
+}
+
+inline Timestamp begin_time(std::size_t row, Timestamp previous, std::uint64_t encoded) {
+    return row ? previous + d::unzig(encoded) : encoded;
+}
+
 template <bool Selective = false, class Visit>
 bool decode(View raw, const Types& types, const Generators& generators,
             std::span<const GeneratorId> ids, std::uint64_t expected, std::size_t limit,
@@ -104,66 +166,10 @@ bool decode(View raw, const Types& types, const Generators& generators,
     auto payload = *schema.fixed_size, columns = 6 + payload / 8;
     d::require(count <= raw.size(), "invalid scalar page row count");
 
-    struct Plane {
-        View bytes;
-        unsigned width;
-        bool relative;
-
-        std::uint64_t value(std::size_t count, std::size_t row) const {
-            if (!width)
-                return 0;
-            if (width > 8) {
-                const auto log_bits = width - 9;
-                const auto bits = 1u << log_bits;
-                const auto index = row << log_bits;
-                return (bytes[index >> 3] >> (index & 7)) & ((1u << bits) - 1);
-            }
-            const auto* p = bytes.data() + row;
-            if (width == 1)
-                return *p;
-            std::uint64_t value = p[0] | std::uint64_t(p[count]) << 8;
-            for (unsigned byte = 2; byte < width; ++byte)
-                value |= std::uint64_t(p[byte * count]) << (byte * 8);
-            return value;
-        }
-
-        void unpack(std::span<std::uint64_t> out, std::size_t count, std::size_t start) const {
-            if (!width) {
-                std::fill(out.begin(), out.end(), 0);
-                return;
-            }
-            std::copy_n(bytes.data() + start, out.size(), out.begin());
-            for (unsigned byte = 1; byte < width; ++byte) {
-                auto plane = bytes.data() + byte * count + start;
-                for (std::size_t i = 0; i < out.size(); ++i)
-                    out[i] |= std::uint64_t(plane[i]) << (byte * 8);
-            }
-        }
-    };
-
     std::vector<Plane> planes;
     planes.reserve(columns);
     for (std::size_t c = 0; c < columns; ++c) {
-        auto descriptor = in.byte();
-        bool relative = c >= 6 && (descriptor & 16);
-        unsigned width = relative ? descriptor ^ 16 : descriptor;
-        if (c >= 6 && !relative && width >= 9 && width <= 11) {
-            const auto per_byte = 8u >> (width - 9);
-            auto data = in.take(count / per_byte + (count % per_byte != 0));
-            auto tail_bits = (count % per_byte) << (width - 9);
-            d::require((!tail_bits || !(data.back() >> tail_bits)) &&
-                           std::any_of(data.begin(), data.end(), [](auto b) { return b != 0; }),
-                       "invalid packed scalar column");
-            planes.push_back({data, width, false});
-            continue;
-        }
-        d::require(width <= 8, "invalid scalar column width");
-        d::require(!width || count <= in.data.size() / width, "truncated scalar plane");
-        auto data = in.take(std::size_t(width) * count);
-        d::require(!width ||
-                       std::any_of(data.end() - count, data.end(), [](auto b) { return b != 0; }),
-                   "noncanonical scalar column width");
-        planes.push_back({data, width, relative});
+        planes.push_back(read_plane(in, c, count));
     }
     in.done();
     auto value = [&](std::size_t c, std::size_t row) { return planes[c].value(count, row); };
@@ -188,7 +194,7 @@ bool decode(View raw, const Types& types, const Generators& generators,
                 d::require(generator.kind == RecordKind::ordinary && generator.payload_type == type,
                            "scalar generator schema mismatch");
             }
-            tx.begin = i ? tx.begin + d::unzig(header[2][j]) : header[2][j];
+            tx.begin = begin_time(i, tx.begin, header[2][j]);
             auto duration = header[3][j];
             d::require(duration <= UINT64_MAX - tx.begin, "scalar interval overflows");
             tx.end = tx.begin + duration;
