@@ -1069,7 +1069,7 @@ std::optional<Id> Writer::intern_with_budget(std::string_view value, std::size_t
 }
 
 Id Writer::add_scope(Id parent, std::string_view name, std::uint16_t type,
-                     std::string_view component) {
+                     std::string_view component, std::span<const Attribute> metadata) {
     auto& p = *impl_;
     p.alive();
     p.parent(parent);
@@ -1078,6 +1078,8 @@ Id Writer::add_scope(Id parent, std::string_view name, std::uint16_t type,
     n.name = intern(name);
     n.type = type;
     n.aux = intern(component);
+    for (const auto& attribute : metadata)
+        append_attribute(n, attribute.key, attribute.value);
     p.nodes.push_back(std::move(n));
     return static_cast<Id>(p.nodes.size() - 1);
 }
@@ -1168,10 +1170,46 @@ void Writer::node_attr(Id node, Id key, const Value& value) {
     p.alive();
     require(node >= p.written_nodes && node < p.nodes.size(), "node is absent or already written",
             ErrorCode::invalid_state);
+    append_attribute(p.nodes[node], key, value);
+}
+
+void Writer::append_attribute(Node& node, Id key, const Value& value) {
+    auto& p = *impl_;
     p.key(key);
-    auto& attrs = p.nodes[node].ensure_details().attributes;
-    unique_attr(attrs, key);
     validate_value(value, p.strings.size(), p.values.size());
+    if (p.strings[key] == "vtr.default_clock") {
+        require(node.kind == Node::scope, "default clock requires a scope");
+        const auto map = resolve_value(value);
+        require(map.tag == Tag::map, "default clock requires a map");
+        Cursor fields(map.payload);
+        const auto count = fields.var();
+        require(count == 1 || count == 2, "invalid default clock fields");
+        for (std::uint64_t i = 0; i < count; ++i) {
+            const auto name = string(fields.id());
+            const auto field = resolve_value(decode_value(fields));
+            if (count == 1) {
+                require(name == "generator_id" && field.tag == Tag::u32 &&
+                            field.number < p.nodes.size(),
+                        "default clock requires a CLOCK generator");
+                const auto& generator = p.nodes[field.number];
+                require(generator.kind == Node::generator && string(generator.aux) == "CLOCK",
+                        "default clock requires a CLOCK generator");
+            } else if (name == "signal_id") {
+                require(field.tag == Tag::u32, "default clock signal_id must be u32");
+                const auto kind = signal_kind(static_cast<Id>(field.number));
+                require(kind.type == SignalKind::bits && kind.width == 1,
+                        "default clock requires a one-bit signal");
+            } else {
+                require(name == "edge" && (field.tag == Tag::str || field.tag == Tag::text),
+                        "default clock requires a signal_id and edge");
+                const auto edge = field.tag == Tag::str ? std::string(string(field.literal))
+                                                        : Cursor(field.payload).string();
+                require(edge == "posedge" || edge == "negedge", "unknown default clock edge");
+            }
+        }
+    }
+    auto& attrs = node.ensure_details().attributes;
+    unique_attr(attrs, key);
     attrs.push_back({key, value});
 }
 

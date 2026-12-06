@@ -87,6 +87,11 @@ impl Reader {
         }
         for (index, node) in self.declarations.nodes.iter().enumerate() {
             self.validate_labels(&node.attributes)?;
+            for attribute in &node.attributes {
+                if self.string(attribute.key)? == crate::default_clock::KEY {
+                    self.default_clock(crate::NodeId(index as u32))?;
+                }
+            }
             let NodeData::Generator { payload_type, .. } = node.data else {
                 continue;
             };

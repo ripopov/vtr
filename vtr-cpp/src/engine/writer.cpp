@@ -802,11 +802,11 @@ Id Writer::intern(std::string_view value) {
 }
 
 Id Writer::add_scope(Id parent, std::string_view name, std::uint16_t type,
-                     std::string_view component) {
+                     std::string_view component, std::span<const wire::Attribute> metadata) {
     auto& p = *impl_;
     return p.call([&] {
         p.alive();
-        return p.native.add_scope(parent, name, type, component);
+        return p.native.add_scope(parent, name, type, component, metadata);
     });
 }
 

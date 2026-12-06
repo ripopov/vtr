@@ -105,3 +105,72 @@ fn declarations_reject_non_scope_parents_and_foreign_handles() {
     a.seal().unwrap();
     b.close().unwrap();
 }
+
+#[test]
+fn scope_with_rejects_an_invalid_clock_without_creating_a_scope() {
+    for mode in [ExecutionMode::Inline, ExecutionMode::Threaded] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scope-clock.vtr");
+        let mut writer = Writer::create_with(
+            &path,
+            WriterOptions {
+                mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let top = writer.scope("top", None).unwrap();
+        let clk = writer
+            .signal(
+                SourceOptions::new("clk", Some(top)),
+                SignalKind::Bits {
+                    width: 1,
+                    states: 2,
+                },
+                VarType::Wire,
+                Direction::Input,
+            )
+            .unwrap();
+        let key = writer.intern("vtr.default_clock").unwrap();
+        let signal_id = writer.intern("signal_id").unwrap();
+        let edge = writer.intern("edge").unwrap();
+        let options = |name, condition: &str| SourceOptions {
+            attributes: vec![Attribute {
+                key,
+                value: Value::Map(vec![
+                    Attribute {
+                        key: signal_id,
+                        value: Value::U32(clk.0),
+                    },
+                    Attribute {
+                        key: edge,
+                        value: Value::Text(condition.into()),
+                    },
+                ]),
+            }],
+            ..SourceOptions::new(name, Some(top))
+        };
+        let valid = writer
+            .scope_with(options("valid", "posedge"), ScopeType::Module, "")
+            .unwrap();
+        writer.flush().unwrap();
+        assert!(
+            writer
+                .scope_with(options("invalid", "sideways"), ScopeType::Module, "")
+                .is_err()
+        );
+        writer.seal().unwrap();
+
+        let reader = Reader::open(path).unwrap();
+        let children: Vec<_> = reader
+            .children(Some(top))
+            .iter()
+            .map(|&id| reader.full_path(id).unwrap())
+            .collect();
+        assert_eq!(children, ["top.clk", "top.valid"]);
+        assert_eq!(
+            reader.default_clock(valid).unwrap(),
+            Some(DefaultClock::Signal(clk, ClockEdge::Posedge))
+        );
+    }
+}

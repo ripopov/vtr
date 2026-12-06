@@ -140,6 +140,18 @@ fn write(path: &str, codec: u8, workers: usize, inline: bool) -> vtr::Result<()>
         VarType::Wire,
         Direction::Implicit,
     )?;
+    writer.set_default_clock(core, clock)?;
+    let child = writer.scope("decoder", Some(core))?;
+    let clk = writer.signal(
+        SourceOptions::new("clk", Some(child)),
+        SignalKind::Bits {
+            width: 1,
+            states: 2,
+        },
+        VarType::Wire,
+        Direction::Input,
+    )?;
+    writer.set_default_signal_clock(child, clk, vtr::ClockEdge::Negedge)?;
     writer.advance_time(0)?;
     writer.clock_run(clock, 0, 2)?;
     writer.emit_batch(&[
@@ -240,6 +252,19 @@ fn write(path: &str, codec: u8, workers: usize, inline: bool) -> vtr::Result<()>
 
 fn read(path: &str) -> vtr::Result<()> {
     let reader = Reader::open(path)?;
+    assert_eq!(
+        reader.effective_clock(reader.find_generator("core.scalar").unwrap())?,
+        Some(vtr::DefaultClock::Generator(
+            reader.find_generator("core.clock").unwrap()
+        ))
+    );
+    assert_eq!(
+        reader.default_clock(reader.find("core.decoder").unwrap())?,
+        Some(vtr::DefaultClock::Signal(
+            reader.find_signal("core.decoder.clk").unwrap(),
+            vtr::ClockEdge::Negedge
+        ))
+    );
     let report = reader.validate()?;
     assert_eq!(report.records, 29);
     assert_eq!(report.relations, 1);

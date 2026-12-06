@@ -637,6 +637,68 @@ std::string_view Reader::string(StringId id) const {
     return detail::translate([&] { return impl_->backend.string(id.value); });
 }
 
+std::optional<DefaultClock> Reader::default_clock(ScopeId scope) const {
+    auto tree = nodes();
+    if (scope.value >= tree.size() || tree[scope.value].kind != NodeKind::scope)
+        throw Error(ErrorCode::invalid_argument, "Default clock requires a scope");
+    for (const auto& attribute : tree[scope.value].metadata) {
+        if (string(attribute.key) != "vtr.default_clock")
+            continue;
+        auto invalid = [] { return Error(ErrorCode::corrupt_data, "Invalid vtr.default_clock"); };
+        auto map = std::get_if<Value::Map>(&resolve_value(attribute.data).data);
+        if (!map)
+            throw invalid();
+        std::optional<SignalId> signal;
+        std::optional<ClockEdge> edge;
+        for (const auto& field : *map) {
+            auto key = string(field.key);
+            const auto& value = resolve_value(field.data).data;
+            if (key == "edge") {
+                std::string_view text;
+                if (auto id = std::get_if<StringId>(&value))
+                    text = string(*id);
+                if (auto s = std::get_if<std::string>(&value))
+                    text = *s;
+                if (text == "posedge")
+                    edge = ClockEdge::posedge;
+                else if (text == "negedge")
+                    edge = ClockEdge::negedge;
+                else
+                    throw invalid();
+            } else {
+                auto id = std::get_if<std::uint32_t>(&value);
+                if (!id)
+                    throw invalid();
+                if (key == "generator_id" && map->size() == 1 && *id < tree.size() &&
+                    tree[*id].kind == NodeKind::generator &&
+                    impl_->backend.container().generators()[*id].kind ==
+                        detail::engine::RecordKind::clock)
+                    return GeneratorId(*id);
+                if (key != "signal_id" || *id >= signals().size() ||
+                    signals()[*id].encoding != SignalEncoding::bits || signals()[*id].width != 1)
+                    throw invalid();
+                signal = SignalId(*id);
+            }
+        }
+        if (map->size() == 2 && signal && edge)
+            return SignalClock{*signal, *edge};
+        throw invalid();
+    }
+    return {};
+}
+
+std::optional<DefaultClock> Reader::effective_clock(GeneratorId generator) const {
+    auto tree = nodes();
+    if (generator.value >= tree.size() || tree[generator.value].kind != NodeKind::generator)
+        throw Error(ErrorCode::invalid_argument, "Unknown generator");
+    if (auto clock = detail::translate([&] { return impl_->backend.clock_for(generator.value); }))
+        return GeneratorId(*clock);
+    for (auto scope = tree[generator.value].parent; scope; scope = tree[scope->value].parent)
+        if (auto clock = default_clock(*scope))
+            return clock;
+    return {};
+}
+
 std::optional<NodeId> Reader::find(std::string_view path) const {
     return detail::translate([&]() -> std::optional<NodeId> {
         auto id = impl_->backend.find_node(path);
@@ -923,6 +985,14 @@ std::string SignalView::as_text() const {
 
 ValidationReport Reader::validate() const {
     return detail::translate([&] {
+        const auto declarations = impl_->backend.nodes();
+        for (std::uint32_t id = 0; id < declarations.size(); ++id)
+            for (const auto& attr : declarations[id].attributes())
+                if (impl_->backend.string(attr.key) == "vtr.default_clock") {
+                    if (declarations[id].kind != detail::wire::Node::scope)
+                        throw Error(ErrorCode::corrupt_data, "Default clock requires a scope");
+                    (void)default_clock(ScopeId(id));
+                }
         auto backend = impl_->backend.validate();
         ValidationReport result{impl_->ending, backend.records, backend.relations, {}};
         for (const auto& missing : backend.missing) {

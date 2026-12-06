@@ -213,13 +213,9 @@ void Writer::metadata(vtr::Metadata data) {
 ScopeId Writer::scope(std::string_view name, std::optional<ScopeId> parent, AttributeView metadata,
                       ScopeDeclaration declaration) {
     return context_->control([&](auto& out) {
-        auto id =
-            out.add_scope(detail::parent_id(parent), name,
-                          static_cast<std::uint16_t>(declaration.kind), declaration.component);
-        for (const auto& item : metadata) {
-            out.node_attribute(id, item.key.value, detail::encode_value(item.data));
-        }
-        return ScopeId(id);
+        return ScopeId(out.add_scope(detail::parent_id(parent), name,
+                                     static_cast<std::uint16_t>(declaration.kind),
+                                     declaration.component, detail::encode_attributes(metadata)));
     });
 }
 
@@ -319,6 +315,27 @@ RecordId Writer::log_raw(Logger logger, TypeId datatype, Timestamp time, ByteVie
 
 ClockSource Writer::clock(SourceOptions options) {
     return {source(std::move(options), "CLOCK", TypeId(0)), recording_origin()};
+}
+
+void Writer::set_default_clock(ScopeId scope, ClockSource clock) {
+    context_->check_origin(clock.origin_);
+    context_->control([&](auto& out) {
+        Value::Map fields{{StringId(out.intern("generator_id")), clock.id_.value}};
+        out.node_attribute(scope.value, out.intern("vtr.default_clock"),
+                           detail::encode_value(fields));
+    });
+}
+
+void Writer::set_default_clock(ScopeId scope, SignalId signal, ClockEdge edge) {
+    if (edge != ClockEdge::posedge && edge != ClockEdge::negedge)
+        throw Error(ErrorCode::invalid_argument, "Unknown clock edge");
+    context_->control([&](auto& out) {
+        Value::Map fields{{StringId(out.intern("signal_id")), signal.value},
+                          {StringId(out.intern("edge")),
+                           std::string(edge == ClockEdge::posedge ? "posedge" : "negedge")}};
+        out.node_attribute(scope.value, out.intern("vtr.default_clock"),
+                           detail::encode_value(fields));
+    });
 }
 
 void Writer::associate_clock_impl(GeneratorId site, std::uint64_t origin, ClockSource clock) {

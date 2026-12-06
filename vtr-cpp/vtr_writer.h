@@ -444,6 +444,8 @@ class Writer final {
 
     [[nodiscard]] ClockSource clock(SourceOptions options);
     // Set before recording or flush publishes the source.
+    void set_default_clock(ScopeId scope, ClockSource clock);
+    void set_default_clock(ScopeId scope, SignalId signal, ClockEdge edge);
     template <class T, SourceKind K> void associate_clock(Source<T, K> site, ClockSource clock);
     [[nodiscard]] SignalId signal(SourceOptions options, SignalKind kind = {},
                                   VariableDeclaration declaration = {});

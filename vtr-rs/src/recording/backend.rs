@@ -208,7 +208,7 @@ impl Backend {
         self.metadata = metadata;
         Ok(())
     }
-    fn node(&mut self, options: SourceOptions, data: NodeData) -> Result<NodeId> {
+    fn validate_node_options(&self, options: &SourceOptions, is_scope: bool) -> Result<()> {
         self.alive()?;
         if options.parent.is_some_and(|parent| {
             self.declarations
@@ -220,6 +220,28 @@ impl Backend {
         }
         validate_attributes(&options.attributes, self.declarations.strings.len() as u64)?;
         self.validate_refs(&options.attributes)?;
+        for attr in &options.attributes {
+            if self.declarations.string(attr.key)? == crate::default_clock::KEY {
+                self.validate_default_clock(is_scope, &attr.value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_default_clock(&self, is_scope: bool, value: &Value) -> Result<()> {
+        if !is_scope {
+            return Err(Error::invalid("default clock requires a scope"));
+        }
+        self.declarations.decode_default_clock(value)?;
+        Ok(())
+    }
+
+    fn node(&mut self, options: SourceOptions, data: NodeData) -> Result<NodeId> {
+        self.validate_node_options(&options, matches!(data, NodeData::Scope { .. }))?;
+        self.insert_node(options, data)
+    }
+
+    fn insert_node(&mut self, options: SourceOptions, data: NodeData) -> Result<NodeId> {
         let name = self.intern(&options.name)?;
         let id = u32::try_from(self.declarations.nodes.len())
             .ok()
@@ -338,21 +360,12 @@ impl Backend {
         var_type: VarType,
         direction: Direction,
     ) -> Result<SignalId> {
-        if options.parent.is_some_and(|parent| {
-            self.declarations
-                .nodes
-                .get(parent.0 as usize)
-                .is_none_or(|node| !matches!(node.data, NodeData::Scope { .. }))
-        }) {
-            return Err(Error::invalid("parent must be a scope"));
-        }
-        validate_attributes(&options.attributes, self.declarations.strings.len() as u64)?;
-        self.validate_refs(&options.attributes)?;
+        self.validate_node_options(&options, false)?;
         self.flush_waves()?;
         let signal = SignalId(self.waveform.add_signal(kind, var_type == VarType::Event)?);
         self.declarations.signals.push(kind);
         self.signal_ownership.push(None);
-        self.node(
+        self.insert_node(
             options,
             NodeData::Signal {
                 var_type: var_type.code(),
@@ -399,6 +412,11 @@ impl Backend {
         }
         self.node(options, NodeData::EnumTable { entries })
     }
+    pub fn set_default_clock(&mut self, scope: NodeId, clock: crate::DefaultClock) -> Result<()> {
+        let attribute = clock.attribute(&mut self.declarations)?;
+        self.node_attribute(scope, attribute)
+    }
+
     pub fn node_attribute(&mut self, node: NodeId, attribute: Attribute) -> Result<()> {
         if node.0 < self.written_nodes {
             return Err(Error::State("node metadata is immutable after publication"));
@@ -418,6 +436,17 @@ impl Backend {
             )
         {
             return Err(Error::invalid("invalid label type"));
+        }
+        if name == crate::default_clock::KEY {
+            let owner = self
+                .declarations
+                .nodes
+                .get(node.0 as usize)
+                .ok_or_else(|| Error::invalid("unknown node"))?;
+            self.validate_default_clock(
+                matches!(owner.data, NodeData::Scope { .. }),
+                &attribute.value,
+            )?;
         }
         if name == "vtr.clock" {
             let &Value::U32(clock) = self.declarations.resolve_value(&attribute.value)? else {

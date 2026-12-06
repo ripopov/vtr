@@ -259,7 +259,7 @@ class Writer {
     std::size_t string_count() const noexcept;
     std::string_view string(Id id) const;
     Id add_scope(Id parent, std::string_view name, std::uint16_t type = 0,
-                 std::string_view component = {});
+                 std::string_view component = {}, std::span<const Attribute> metadata = {});
     std::pair<Id, Id> add_var(Id parent, std::string_view name, SignalKind kind,
                               std::uint16_t type = 16, std::uint8_t direction = 0);
     Id add_alias(Id parent, std::string_view name, Id signal, std::uint16_t type = 16,
@@ -295,6 +295,7 @@ class Writer {
     void close();
 
   private:
+    void append_attribute(Node& node, Id key, const Value& value);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

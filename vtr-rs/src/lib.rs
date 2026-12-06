@@ -6,6 +6,8 @@ pub mod attributes;
 mod block;
 pub mod census;
 pub mod codec;
+mod default_clock;
+pub use default_clock::{ClockEdge, DefaultClock};
 pub mod declarations;
 pub mod error;
 pub mod framing;

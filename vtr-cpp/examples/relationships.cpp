@@ -16,7 +16,16 @@ void write_relationships(const char* path) {
     auto messages =
         vtr::logging::declare<Instruction>(trace, {.format = "pc={0:#x} opcode={1:#x}"});
     auto clock = trace.clock({.name = "clock", .parent = core});
-    trace.associate_clock(instructions, clock);
+    trace.set_default_clock(core, clock);
+    auto decoder = trace.scope("decoder", core);
+    auto clk = trace.signal({.name = "clk", .parent = decoder});
+    trace.set_default_clock(decoder, clk, vt::ClockEdge::posedge);
+    auto decoded = trace.transactions<Instruction>({.name = "decoded", .parent = decoder});
+    trace.emit(clk, 0);
+    for (vt::Timestamp tick = 3; tick <= 15; tick += 3) {
+        trace.advance_time(tick);
+        trace.emit(clk, (tick / 3) % 2);
+    }
     auto label = trace.intern("vtr.label");
     auto phase = trace.intern("decode");
     auto lane = trace.intern("pipeline");
@@ -25,6 +34,8 @@ void write_relationships(const char* path) {
     auto stretch = trace.run(clock, 0, 2);
     Instruction first{0x8000, 0x00100093};
     Instruction second{0x8004, 0x00108133};
+    auto decode = trace.begin_at(decoded, 4, first);
+    trace.end_at(decode, 15, vt::Status::ok);
     auto parent = trace.begin_at(instructions, 10, first);
     trace.attribute(parent, label, trace.intern("addi x1, x0, 1"));
     auto child = trace.begin_at(instructions, 12, second, {.parent = parent});
@@ -61,7 +72,8 @@ int read_relationships(const char* path) {
         std::cerr << "No core0.instructions generator in this file\n";
         return 1;
     }
-    auto clock = input.find_generator("core0.clock");
+    auto source = input.effective_clock(*instructions);
+    auto clock = source ? std::get_if<vt::GeneratorId>(&*source) : nullptr;
     if (!clock) {
         std::cerr << "No core0.clock generator in this file\n";
         return 1;

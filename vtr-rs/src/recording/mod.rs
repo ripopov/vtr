@@ -588,6 +588,25 @@ impl Writer {
             origin: source.origin,
         })
     }
+    pub fn set_default_clock(&mut self, scope: NodeId, clock: ClockSource) -> Result<()> {
+        self.front.check(clock.origin)?;
+        self.set_scope_clock(scope, crate::DefaultClock::Generator(clock.id))
+    }
+
+    pub fn set_default_signal_clock(
+        &mut self,
+        scope: NodeId,
+        signal: SignalId,
+        edge: crate::ClockEdge,
+    ) -> Result<()> {
+        self.set_scope_clock(scope, crate::DefaultClock::Signal(signal, edge))
+    }
+
+    fn set_scope_clock(&mut self, scope: NodeId, clock: crate::DefaultClock) -> Result<()> {
+        let _guard = self.crash.guard();
+        self.control(move |backend| backend.set_default_clock(scope, clock))
+    }
+
     pub fn associate_clock<T, K>(
         &mut self,
         source: Source<T, K>,

@@ -65,6 +65,14 @@ using TypeId = Identifier<detail::TypeTag, std::uint32_t>;
 using RecordId = Identifier<detail::RecordTag, std::uint64_t>;
 using BlockId = Identifier<detail::BlockTag, std::uint64_t>;
 
+enum class ClockEdge { posedge, negedge };
+struct SignalClock {
+    SignalId signal;
+    ClockEdge edge;
+    friend bool operator==(const SignalClock&, const SignalClock&) = default;
+};
+using DefaultClock = std::variant<GeneratorId, SignalClock>;
+
 struct RecordingId {
     std::array<std::byte, 16> bytes;
     friend bool operator==(const RecordingId&, const RecordingId&) = default;

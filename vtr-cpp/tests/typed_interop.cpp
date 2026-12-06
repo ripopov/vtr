@@ -72,6 +72,10 @@ void write(const char* path, unsigned codec, unsigned workers, std::string_view 
     auto real =
         writer.signal({.name = "real", .parent = core}, {.encoding = vt::SignalEncoding::real});
     auto wide = writer.signal({.name = "wide", .parent = core}, {.width = 129});
+    writer.set_default_clock(core, clock);
+    auto decoder = writer.scope("decoder", core);
+    auto clk = writer.signal({.name = "clk", .parent = decoder});
+    writer.set_default_clock(decoder, clk, vt::ClockEdge::negedge);
     writer.advance_time(0);
     writer.run(clock, 0, 2);
     writer.emit(std::array{vt::SignalUpdate{counter, 0}, vt::SignalUpdate{counter, 1}});
@@ -147,6 +151,10 @@ void read(const char* path) {
     std::optional<vt::PayloadView> retained_arguments;
     {
         vt::Reader reader(path);
+        check(reader.effective_clock(*reader.find_generator("core.scalar")) ==
+              vt::DefaultClock{*reader.find_generator("core.clock")});
+        check(reader.default_clock(vt::ScopeId(reader.find("core.decoder")->value)) ==
+              vt::DefaultClock{vt::SignalClock{*reader.find_signal("core.decoder.clk"), vt::ClockEdge::negedge}});
         const auto report = reader.validate();
         check(report.records == 29 && report.relations == 1 && report.missing.empty());
         auto owner = reader.lookup(vt::RecordId(2));

@@ -175,6 +175,31 @@ void named_lookups(const std::filesystem::path& path, vt::ExecutionMode mode, bo
                                              {.encoding = vt::SignalEncoding::real});
     const auto group = writer.scope("group", root);
     const auto source = writer.transactions<std::uint64_t>({.name = "requests", .parent = group});
+    if (mode == vt::ExecutionMode::inline_) {
+        auto bus = writer.signal({.name = "bus", .parent = root}, {.width = 8});
+        try {
+            writer.set_default_clock(group, bus, vt::ClockEdge::posedge);
+            check(false, "bus accepted as scope clock");
+        } catch (const vt::Error& error) {
+            check(error.code() == vt::ErrorCode::invalid_argument, "bus default rejected");
+        }
+    }
+    const auto key = writer.intern("vtr.default_clock");
+    const auto signal_id = writer.intern("signal_id"), edge = writer.intern("edge");
+    const auto metadata = [&](vt::Value condition) -> vt::Attributes {
+        return {{key, vt::Value::Map{{signal_id, signal.value}, {edge, std::move(condition)}}}};
+    };
+    if (mode == vt::ExecutionMode::inline_) {
+        try {
+            (void)writer.scope("sampled", root, metadata(std::string("sideways")));
+            check(false, "generic scope metadata accepted an invalid edge");
+        } catch (const vt::Error& error) {
+            check(error.code() == vt::ErrorCode::invalid_argument, "invalid generic edge rejected");
+        }
+    }
+    const auto sampled = writer.scope("sampled", root, metadata(writer.intern("posedge")));
+    writer.set_default_clock(root, clock);
+    writer.set_default_clock(group, signal, vt::ClockEdge::negedge);
     writer.associate_clock(source, clock);
     writer.run(clock, 0, 2);
     writer.emit(signal, 1);
@@ -184,6 +209,17 @@ void named_lookups(const std::filesystem::path& path, vt::ExecutionMode mode, bo
     writer.end(owner, vt::Status::ok);
     writer.close();
     vt::Reader reader(path);
+    check(reader.default_clock(sampled) == vt::DefaultClock{vt::SignalClock{signal, vt::ClockEdge::posedge}},
+          "generic scope metadata round-trips after a rejected declaration");
+    unsigned sampled_scopes = 0;
+    for (const auto& node : reader.nodes())
+        if (node.parent == root && reader.string(node.name) == "sampled")
+            ++sampled_scopes;
+    check(sampled_scopes == 1, "rejecting scope metadata leaves no partial declaration");
+    check(reader.default_clock(group) == vt::DefaultClock{vt::SignalClock{signal, vt::ClockEdge::negedge}},
+          "one-bit clock recorded after correcting the selection");
+    check(reader.effective_clock(source.id()) == vt::DefaultClock{clock.id()},
+          "explicit association overrides the child scope clock");
     check(reader.find_generator("top.clk") == clock.id(),
           "find generator despite a same-named waveform");
     check(reader.find_signal("top.clk") == signal,

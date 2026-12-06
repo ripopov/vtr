@@ -48,7 +48,7 @@ class Writer {
     Id intern(std::string_view value);
     Id intern_value(const Value& value);
     Id add_scope(Id parent, std::string_view name, std::uint16_t type = 0,
-                 std::string_view component = {});
+                 std::string_view component = {}, std::span<const wire::Attribute> metadata = {});
     std::pair<Id, Id> add_var(Id parent, std::string_view name, SignalKind kind,
                               std::uint16_t type = 16, std::uint8_t direction = 0);
     Id add_alias(Id parent, std::string_view name, Id signal, std::uint16_t type = 16,

@@ -216,7 +216,8 @@ bind one immutable payload datatype. CLOCK and LOG generators declare unit
 (datatype 0). A LOG generator names a stream; each segment selects its payload
 datatype independently of that generator. See [TRANSACTIONS.md](TRANSACTIONS.md).
 Datatype attributes carry application metadata without adding hierarchy nodes.
-Scope grouping does not inherit record kind or metadata.
+Scope grouping does not inherit record kind or metadata except for the
+default clock (§5.3).
 
 A declaring signal stores `u8 encoding`: 0 bits/2-state, 1 bits/4-state,
 2 bits/9-state, 3 binary64 real, 4 opaque variable-length bytes. Codes 0–2 append
@@ -303,6 +304,10 @@ Every referenced string and interned value must already exist.
 
 Keys starting with `vtr.` or `log.` are reserved. `vtr.label`, when present, resolves
 to `str` or `text`. `vtr.clock` resolves to a `u32` generator ID referring to a CLOCK source.
+The nearest enclosing scope’s `vtr.default_clock` map supplies cycle and
+sampling edges. `{generator_id: u32}` selects a CLOCK generator.
+`{signal_id: u32, edge: str|text}` selects `posedge` (0→1) or `negedge` (1→0)
+on a one-bit signal. Explicit generator clock associations take precedence.
 Logging helpers interpret datatype metadata as described in [LOGGING.md](LOGGING.md).
 
 ### 5.4 Interned values
