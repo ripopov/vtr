@@ -65,7 +65,7 @@ using TypeId = Identifier<detail::TypeTag, std::uint32_t>;
 using RecordId = Identifier<detail::RecordTag, std::uint64_t>;
 using BlockId = Identifier<detail::BlockTag, std::uint64_t>;
 
-enum class ClockEdge { posedge, negedge };
+enum class ClockEdge { posedge, negedge, change };
 struct SignalClock {
     SignalId signal;
     ClockEdge edge;

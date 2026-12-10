@@ -327,12 +327,17 @@ void Writer::set_default_clock(ScopeId scope, ClockSource clock) {
 }
 
 void Writer::set_default_clock(ScopeId scope, SignalId signal, ClockEdge edge) {
-    if (edge != ClockEdge::posedge && edge != ClockEdge::negedge)
+    std::string_view name;
+    switch (edge) {
+    case ClockEdge::posedge: name = "posedge"; break;
+    case ClockEdge::negedge: name = "negedge"; break;
+    case ClockEdge::change: name = "change"; break;
+    default:
         throw Error(ErrorCode::invalid_argument, "Unknown clock edge");
+    }
     context_->control([&](auto& out) {
         Value::Map fields{{StringId(out.intern("signal_id")), signal.value},
-                          {StringId(out.intern("edge")),
-                           std::string(edge == ClockEdge::posedge ? "posedge" : "negedge")}};
+                          {StringId(out.intern("edge")), std::string(name)}};
         out.node_attribute(scope.value, out.intern("vtr.default_clock"),
                            detail::encode_value(fields));
     });

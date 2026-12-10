@@ -445,6 +445,7 @@ class Writer final {
     [[nodiscard]] ClockSource clock(SourceOptions options);
     // Set before recording or flush publishes the source.
     void set_default_clock(ScopeId scope, ClockSource clock);
+    /// Use change for any bit width. Posedge and negedge require a one-bit signal.
     void set_default_clock(ScopeId scope, SignalId signal, ClockEdge edge);
     template <class T, SourceKind K> void associate_clock(Source<T, K> site, ClockSource clock);
     [[nodiscard]] SignalId signal(SourceOptions options, SignalKind kind = {},

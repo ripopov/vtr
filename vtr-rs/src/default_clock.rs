@@ -7,6 +7,8 @@ use crate::{
 pub enum ClockEdge {
     Posedge,
     Negedge,
+    /// Any change in the full value of a bit signal, including X and Z transitions.
+    Change,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -32,6 +34,7 @@ impl DefaultClock {
                         match edge {
                             ClockEdge::Posedge => "posedge",
                             ClockEdge::Negedge => "negedge",
+                            ClockEdge::Change => "change",
                         }
                         .into(),
                     ),
@@ -80,6 +83,7 @@ impl Declarations {
                     edge = Some(match text {
                         "posedge" => ClockEdge::Posedge,
                         "negedge" => ClockEdge::Negedge,
+                        "change" => ClockEdge::Change,
                         _ => return Err(invalid()),
                     });
                 }
@@ -93,7 +97,7 @@ impl Declarations {
             (2, None, Some(id), Some(edge))
                 if matches!(
                     self.signals.get(id.0 as usize),
-                    Some(SignalKind::Bits { width: 1, .. })
+                    Some(SignalKind::Bits { width, .. }) if edge == ClockEdge::Change || *width == 1
                 ) =>
             {
                 Ok(DefaultClock::Signal(id, edge))

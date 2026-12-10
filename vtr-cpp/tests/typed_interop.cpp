@@ -76,6 +76,9 @@ void write(const char* path, unsigned codec, unsigned workers, std::string_view 
     auto decoder = writer.scope("decoder", core);
     auto clk = writer.signal({.name = "clk", .parent = decoder});
     writer.set_default_clock(decoder, clk, vt::ClockEdge::negedge);
+    auto sampled = writer.scope("sampled", decoder);
+    writer.set_default_clock(sampled, wide, vt::ClockEdge::change);
+    (void)writer.events({.name = "events", .parent = sampled});
     writer.advance_time(0);
     writer.run(clock, 0, 2);
     writer.emit(std::array{vt::SignalUpdate{counter, 0}, vt::SignalUpdate{counter, 1}});
@@ -155,6 +158,8 @@ void read(const char* path) {
               vt::DefaultClock{*reader.find_generator("core.clock")});
         check(reader.default_clock(vt::ScopeId(reader.find("core.decoder")->value)) ==
               vt::DefaultClock{vt::SignalClock{*reader.find_signal("core.decoder.clk"), vt::ClockEdge::negedge}});
+        check(reader.effective_clock(*reader.find_generator("core.decoder.sampled.events")) ==
+              vt::DefaultClock{vt::SignalClock{*reader.find_signal("core.wide"), vt::ClockEdge::change}});
         const auto report = reader.validate();
         check(report.records == 29 && report.relations == 1 && report.missing.empty());
         auto owner = reader.lookup(vt::RecordId(2));

@@ -593,6 +593,7 @@ impl Writer {
         self.set_scope_clock(scope, crate::DefaultClock::Generator(clock.id))
     }
 
+    /// Use `ClockEdge::Change` for any bit width. Posedge and negedge require a one-bit signal.
     pub fn set_default_signal_clock(
         &mut self,
         scope: NodeId,

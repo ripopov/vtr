@@ -663,6 +663,8 @@ std::optional<DefaultClock> Reader::default_clock(ScopeId scope) const {
                     edge = ClockEdge::posedge;
                 else if (text == "negedge")
                     edge = ClockEdge::negedge;
+                else if (text == "change")
+                    edge = ClockEdge::change;
                 else
                     throw invalid();
             } else {
@@ -675,12 +677,13 @@ std::optional<DefaultClock> Reader::default_clock(ScopeId scope) const {
                         detail::engine::RecordKind::clock)
                     return GeneratorId(*id);
                 if (key != "signal_id" || *id >= signals().size() ||
-                    signals()[*id].encoding != SignalEncoding::bits || signals()[*id].width != 1)
+                    signals()[*id].encoding != SignalEncoding::bits)
                     throw invalid();
                 signal = SignalId(*id);
             }
         }
-        if (map->size() == 2 && signal && edge)
+        if (map->size() == 2 && signal && edge &&
+            (*edge == ClockEdge::change || signals()[signal->value].width == 1))
             return SignalClock{*signal, *edge};
         throw invalid();
     }

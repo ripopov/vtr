@@ -307,7 +307,11 @@ to `str` or `text`. `vtr.clock` resolves to a `u32` generator ID referring to a 
 The nearest enclosing scope’s `vtr.default_clock` map supplies cycle and
 sampling edges. `{generator_id: u32}` selects a CLOCK generator.
 `{signal_id: u32, edge: str|text}` selects `posedge` (0→1) or `negedge` (1→0)
-on a one-bit signal. Explicit generator clock associations take precedence.
+on a one-bit signal, or `change` on a bit signal of any width. A change produces
+one sampling tick when the final value at a timestamp differs from the preceding
+value. All bits and logic states participate in the comparison. A first observation
+without a preceding value establishes the baseline. Explicit generator clock
+associations take precedence.
 Logging helpers interpret datatype metadata as described in [LOGGING.md](LOGGING.md).
 
 ### 5.4 Interned values

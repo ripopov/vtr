@@ -152,6 +152,9 @@ fn write(path: &str, codec: u8, workers: usize, inline: bool) -> vtr::Result<()>
         Direction::Input,
     )?;
     writer.set_default_signal_clock(child, clk, vtr::ClockEdge::Negedge)?;
+    let sampled = writer.scope("sampled", Some(child))?;
+    writer.set_default_signal_clock(sampled, wide, vtr::ClockEdge::Change)?;
+    writer.events::<()>(SourceOptions::new("events", Some(sampled)))?;
     writer.advance_time(0)?;
     writer.clock_run(clock, 0, 2)?;
     writer.emit_batch(&[
@@ -266,6 +269,17 @@ fn read(path: &str) -> vtr::Result<()> {
         ))
     );
     let report = reader.validate()?;
+    assert_eq!(
+        reader.effective_clock(
+            reader
+                .find_generator("core.decoder.sampled.events")
+                .unwrap()
+        )?,
+        Some(vtr::DefaultClock::Signal(
+            reader.find_signal("core.wide").unwrap(),
+            vtr::ClockEdge::Change
+        ))
+    );
     assert_eq!(report.records, 29);
     assert_eq!(report.relations, 1);
     assert!(report.missing.is_empty());

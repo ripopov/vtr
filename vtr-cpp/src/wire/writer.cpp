@@ -1184,6 +1184,8 @@ void Writer::append_attribute(Node& node, Id key, const Value& value) {
         Cursor fields(map.payload);
         const auto count = fields.var();
         require(count == 1 || count == 2, "invalid default clock fields");
+        std::optional<SignalKind> signal;
+        std::string edge;
         for (std::uint64_t i = 0; i < count; ++i) {
             const auto name = string(fields.id());
             const auto field = resolve_value(decode_value(fields));
@@ -1196,16 +1198,21 @@ void Writer::append_attribute(Node& node, Id key, const Value& value) {
                         "default clock requires a CLOCK generator");
             } else if (name == "signal_id") {
                 require(field.tag == Tag::u32, "default clock signal_id must be u32");
-                const auto kind = signal_kind(static_cast<Id>(field.number));
-                require(kind.type == SignalKind::bits && kind.width == 1,
-                        "default clock requires a one-bit signal");
+                signal = signal_kind(static_cast<Id>(field.number));
             } else {
                 require(name == "edge" && (field.tag == Tag::str || field.tag == Tag::text),
                         "default clock requires a signal_id and edge");
-                const auto edge = field.tag == Tag::str ? std::string(string(field.literal))
-                                                        : Cursor(field.payload).string();
-                require(edge == "posedge" || edge == "negedge", "unknown default clock edge");
+                edge = field.tag == Tag::str ? std::string(string(field.literal))
+                                            : Cursor(field.payload).string();
+                require(edge == "posedge" || edge == "negedge" || edge == "change",
+                        "unknown default clock edge");
             }
+        }
+        if (count == 2) {
+            require(signal && !edge.empty(), "default clock requires a signal_id and edge");
+            require(signal->type == SignalKind::bits, "default clock requires a bit signal");
+            require(edge == "change" || signal->width == 1,
+                    "posedge and negedge require a one-bit signal");
         }
     }
     auto& attrs = node.ensure_details().attributes;
