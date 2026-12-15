@@ -877,7 +877,7 @@ impl<'a> TransactionBlockView<'a> {
         query: Option<TransactionQuery>,
     ) -> Result<bool> {
         let raw = self.read_page(page)?;
-        self.decode_raw_page(&raw, page, tx, relation, query)
+        self.decode_raw_page::<true>(&raw, page, tx, relation, query)
     }
 
     pub(crate) fn read_page(&self, page: &TransactionPage) -> Result<Vec<u8>> {
@@ -1001,7 +1001,7 @@ impl<'a> TransactionBlockView<'a> {
         Ok(complete)
     }
 
-    fn decode_raw_page(
+    fn decode_raw_page<const DETAIL: bool>(
         &self,
         raw: &[u8],
         page: &TransactionPage,
@@ -1015,8 +1015,37 @@ impl<'a> TransactionBlockView<'a> {
         if raw.first() == Some(&2) {
             self.decode_scalar_page::<false>(raw, page, tx, query, &[])
         } else {
-            page::decode::<false, true>(raw, page.bounds, self, tx, relation, query, &[])
+            page::decode::<false, DETAIL>(raw, page.bounds, self, tx, relation, query, &[])
         }
+    }
+
+    pub(crate) fn scan_generator<const DETAIL: bool>(
+        &self,
+        generator: GeneratorId,
+        mut visit: impl FnMut(Transaction) -> bool,
+    ) -> Result<()> {
+        let query = Some(TransactionQuery {
+            generator: Some(generator),
+            ..Default::default()
+        });
+        let mut decoder = crate::codec::Decompressor::new();
+        for page in &self.directory.pages {
+            if page.bounds.transactions == 0 {
+                continue;
+            }
+            let start = page.blob_offset as usize;
+            let raw = wire::decompress_with(
+                &self.blobs[start..start + page.blob_length as usize],
+                page.raw_length as usize,
+                &mut decoder,
+            )?;
+            let complete =
+                self.decode_raw_page::<DETAIL>(&raw, page, &mut visit, &mut |_| true, query)?;
+            if !complete {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn lookup_ids<const DETAIL: bool>(
@@ -1119,7 +1148,7 @@ impl<'a> TransactionBlockView<'a> {
             let Some(raw) = load_page(index as u32, page)? else {
                 continue;
             };
-            if !self.decode_raw_page(&raw, page, &mut visit, &mut |_| true, Some(query))? {
+            if !self.decode_raw_page::<true>(&raw, page, &mut visit, &mut |_| true, Some(query))? {
                 return Ok(());
             }
         }

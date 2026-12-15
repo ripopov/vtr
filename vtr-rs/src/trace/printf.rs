@@ -201,7 +201,7 @@ impl Reader {
         format: &str,
         payload: &PayloadView,
     ) -> Result<Vec<u8>> {
-        if payload.types.origin != self.identity() {
+        if payload.storage.types.origin != self.identity() {
             return Err(Error::invalid("payload belongs to another recording"));
         }
         let limit = self.options.max_payload_bytes;

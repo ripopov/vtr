@@ -237,3 +237,60 @@ fn selected_records_and_parent_summaries_survive_mixed_requests_and_reader_close
         );
     }
 }
+
+#[test]
+fn generator_blocks_return_only_matching_owners_with_optional_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blocks.vtr");
+    let mut writer = Writer::create(&path).unwrap();
+    let source = writer
+        .transactions::<u64>(SourceOptions::new("work", None), "WORK")
+        .unwrap();
+    let other = writer
+        .transactions::<u64>(SourceOptions::new("other", None), "WORK")
+        .unwrap();
+    let name = writer.intern("dispatch").unwrap();
+    let mut expected = Vec::new();
+    for i in 0..96 {
+        let start = i * 10;
+        let tx = writer.begin_at(source, start, &i, None).unwrap();
+        let noise = writer.begin_at(other, start, &0, None).unwrap();
+        writer.end_at(noise, start + 1, Status::Ok).unwrap();
+        if i >= 32 {
+            writer
+                .embedded_event(tx.owner(), start + 2, name, vec![])
+                .unwrap();
+        }
+        writer.end_at(tx, start + 3, Status::Ok).unwrap();
+        expected.push((tx.id(), start, start + 3, i, Status::Ok));
+        if i % 32 == 31 {
+            writer.flush().unwrap();
+        }
+    }
+    writer.close().unwrap();
+    let reader = Reader::open(path).unwrap();
+    let mut summaries = Vec::new();
+    let mut events = Vec::new();
+    for block in reader.transaction_blocks(source.id()) {
+        block
+            .summaries(|row| {
+                summaries.push((
+                    row.id(),
+                    row.begin(),
+                    row.end(),
+                    row.payload().decode::<u64>().unwrap(),
+                    row.status(),
+                ));
+                true
+            })
+            .unwrap();
+        block
+            .visit(|row| {
+                events.extend(row.events().iter().map(|event| event.time));
+                true
+            })
+            .unwrap();
+    }
+    assert_eq!(summaries, expected);
+    assert_eq!(events, (32..96).map(|i| i * 10 + 2).collect::<Vec<_>>());
+}

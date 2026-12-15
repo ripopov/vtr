@@ -572,7 +572,7 @@ impl Reader {
         payload: &PayloadView,
         locale: &FormatLocale<'_>,
     ) -> Result<Vec<u8>> {
-        if payload.types.origin != self.identity() {
+        if payload.storage.types.origin != self.identity() {
             return Err(Error::invalid("payload belongs to another recording"));
         }
         let structure = matches!(
@@ -812,7 +812,7 @@ impl Reader {
         output.text()
     }
     pub fn format_payload(&self, payload: &PayloadView) -> Result<String> {
-        if !std::sync::Arc::ptr_eq(&self.types, &payload.types) {
+        if !std::sync::Arc::ptr_eq(&self.types, &payload.storage.types) {
             return Err(Error::invalid("payload schema belongs to another reader"));
         }
         let datatype = payload.schema().get(payload.datatype())?;

@@ -5,7 +5,7 @@ mod expansion;
 mod format;
 mod hierarchy;
 mod lookup;
-pub use lookup::RecordSummary;
+pub use lookup::{RecordSummary, TransactionBlock};
 mod payload;
 mod printf;
 pub use format::FormatLocale;
@@ -230,7 +230,6 @@ impl Record {
             (self.data.datatype, self.data.raw.payload.len())
         };
         PayloadView {
-            types: self.data.types.clone(),
             storage: self.data.clone(),
             datatype,
             range: 0..length,

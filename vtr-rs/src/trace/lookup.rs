@@ -5,7 +5,62 @@ use std::collections::BTreeMap;
 use super::{Embedded, Reader, Record};
 use crate::{RecordId, Result, records::id_range};
 
+/// One independent unit of a generator scan, in recording order.
+pub struct TransactionBlock<'a> {
+    reader: &'a Reader,
+    section: &'a super::Section,
+    generator: crate::GeneratorId,
+}
+
+impl TransactionBlock<'_> {
+    /// Visits complete owners with embedded activity and child locators.
+    /// Returning false stops this block only. The reader's caches are unchanged.
+    pub fn visit(&self, visit: impl FnMut(Record) -> bool) -> Result<()> {
+        self.scan::<true>(visit)
+    }
+
+    /// Visits owners without decoding embedded activity or retaining child locators.
+    /// Returning false stops this block only.
+    pub fn summaries(&self, mut visit: impl FnMut(RecordSummary) -> bool) -> Result<()> {
+        self.scan::<false>(|record| visit(RecordSummary(record)))
+    }
+
+    fn scan<const DETAIL: bool>(&self, mut visit: impl FnMut(Record) -> bool) -> Result<()> {
+        let kind = self
+            .reader
+            .declarations
+            .generators
+            .get(self.generator)?
+            .kind;
+        self.reader
+            .transaction_block(self.section)?
+            .scan_generator::<DETAIL>(self.generator, |raw| visit(self.reader.retain(raw, kind)))
+    }
+}
+
 impl Reader {
+    /// Blocks containing transactions or clocks from this generator. Blocks can
+    /// be visited concurrently. As with summaries, use validate for a full check.
+    pub fn transaction_blocks(
+        &self,
+        generator: crate::GeneratorId,
+    ) -> impl Iterator<Item = TransactionBlock<'_>> {
+        let query = crate::TransactionQuery {
+            generator: Some(generator),
+            ..Default::default()
+        };
+        self.sections()
+            .iter()
+            .filter(move |s| {
+                s.kind == 5 && self.transaction_directories[&s.block_number].matches(query)
+            })
+            .map(move |section| TransactionBlock {
+                reader: self,
+                section,
+                generator,
+            })
+    }
+
     /// Resolves IDs by page, visiting each found input occurrence with its input index.
     /// Visits scan owners, located records, then embedded records in block/page order
     /// within each pass. Missing and zero IDs are not visited.
@@ -149,7 +204,30 @@ fn visit_requested(
 #[derive(Clone, Debug)]
 pub struct RecordSummary(Record);
 
+impl From<Record> for RecordSummary {
+    fn from(record: Record) -> Self {
+        Self(record)
+    }
+}
+
 impl RecordSummary {
+    #[must_use]
+    pub fn begin(&self) -> u64 {
+        self.0.begin()
+    }
+    #[must_use]
+    pub fn end(&self) -> u64 {
+        self.0.end()
+    }
+    #[must_use]
+    pub fn status(&self) -> crate::Status {
+        self.0.status()
+    }
+    #[must_use]
+    pub fn span_kind(&self) -> crate::SpanKind {
+        self.0.span_kind()
+    }
+
     #[must_use]
     pub fn id(&self) -> RecordId {
         self.0.id()

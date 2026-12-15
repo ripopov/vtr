@@ -10,7 +10,6 @@ use crate::{
 /// A file-local typed payload retained independently of its reader and caches.
 #[derive(Clone, Debug)]
 pub struct PayloadView {
-    pub(super) types: Arc<super::RecordTypes>,
     pub(super) storage: Arc<super::RecordData>,
     pub(crate) datatype: TypeId,
     pub(crate) range: Range<usize>,
@@ -28,12 +27,12 @@ impl PayloadView {
     }
     #[must_use]
     pub fn schema(&self) -> &Types {
-        &self.types
+        &self.storage.types
     }
 
     pub fn decode<T: Payload>(&self) -> Result<T> {
         decode_payload(
-            &self.types,
+            self.schema(),
             self.datatype,
             self.bytes(),
             self.allocation_limit,
@@ -45,7 +44,7 @@ impl PayloadView {
             .bytes()
             .get(offset..)
             .ok_or_else(|| Error::corrupt("payload field exceeds storage"))?;
-        let length = self.types.canonical_len(datatype, tail)?;
+        let length = self.schema().canonical_len(datatype, tail)?;
         Ok(Self {
             datatype,
             range: self.range.start + offset..self.range.start + offset + length,
@@ -54,7 +53,7 @@ impl PayloadView {
     }
 
     pub fn field(&self, name: &str) -> Result<Self> {
-        let TypeKind::Struct(fields) = &self.types.get(self.datatype)?.kind else {
+        let TypeKind::Struct(fields) = &self.schema().get(self.datatype)?.kind else {
             return Err(Error::invalid("payload is not a structure"));
         };
         let mut offset = 0;
@@ -63,14 +62,14 @@ impl PayloadView {
                 return self.child(field.datatype, offset);
             }
             offset += self
-                .types
+                .schema()
                 .canonical_len(field.datatype, &self.bytes()[offset..])?;
         }
         Err(Error::invalid(format!("unknown payload field {name}")))
     }
 
     pub fn len(&self) -> Result<usize> {
-        Ok(match &self.types.get(self.datatype)?.kind {
+        Ok(match &self.schema().get(self.datatype)?.kind {
             TypeKind::Struct(fields) => fields.len(),
             TypeKind::Array { count, .. } => *count as usize,
             TypeKind::Sequence { .. } => Cursor::new(self.bytes()).u32()? as usize,
@@ -85,7 +84,7 @@ impl PayloadView {
     /// Iterate structure fields or collection elements in declaration order.
     /// Earlier siblings are not rescanned, and each returned view retains its storage.
     pub fn children(&self) -> Result<impl ExactSizeIterator<Item = Result<Self>> + '_> {
-        let kind = &self.types.get(self.datatype)?.kind;
+        let kind = &self.schema().get(self.datatype)?.kind;
         let (count, mut offset) = match kind {
             TypeKind::Struct(fields) => (fields.len(), 0),
             TypeKind::Array { count, .. } => (*count as usize, 0),
@@ -105,19 +104,19 @@ impl PayloadView {
     }
 
     pub fn at(&self, index: usize) -> Result<Self> {
-        if let TypeKind::Struct(fields) = &self.types.get(self.datatype)?.kind {
+        if let TypeKind::Struct(fields) = &self.schema().get(self.datatype)?.kind {
             let field = fields
                 .get(index)
                 .ok_or_else(|| Error::invalid("payload field index is out of range"))?;
             let mut offset = 0;
             for previous in &fields[..index] {
                 offset += self
-                    .types
+                    .schema()
                     .canonical_len(previous.datatype, &self.bytes()[offset..])?;
             }
             return self.child(field.datatype, offset);
         }
-        let (element, count, mut offset) = match &self.types.get(self.datatype)?.kind {
+        let (element, count, mut offset) = match &self.schema().get(self.datatype)?.kind {
             TypeKind::Array { element, count } => (*element, *count as usize, 0),
             TypeKind::Sequence { element } => {
                 (*element, Cursor::new(self.bytes()).u32()? as usize, 4)
@@ -127,23 +126,25 @@ impl PayloadView {
         if index >= count {
             return Err(Error::invalid("payload index is out of range"));
         }
-        if let Some(size) = self.types.get(element)?.fixed_size {
+        if let Some(size) = self.schema().get(element)?.fixed_size {
             offset += index
                 .checked_mul(size as usize)
                 .ok_or_else(|| Error::corrupt("payload offset overflow"))?;
         } else {
             for _ in 0..index {
-                offset += self.types.canonical_len(element, &self.bytes()[offset..])?;
+                offset += self
+                    .schema()
+                    .canonical_len(element, &self.bytes()[offset..])?;
             }
         }
         self.child(element, offset)
     }
 
     pub fn scalar(&self) -> Result<Value> {
-        let datatype = self.types.get(self.datatype)?;
+        let datatype = self.schema().get(self.datatype)?;
         let primitive = match datatype.kind {
             TypeKind::Scalar(primitive) => primitive,
-            TypeKind::Enum { underlying, .. } => match self.types.get(underlying)?.kind {
+            TypeKind::Enum { underlying, .. } => match self.schema().get(underlying)?.kind {
                 TypeKind::Scalar(primitive) => primitive,
                 _ => return Err(Error::Corrupt("invalid enum base")),
             },
