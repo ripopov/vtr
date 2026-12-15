@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use super::{
-    EmbeddedEvent, EmbeddedStage, Relation, Transaction, TransactionBlockView, TransactionBounds,
-    TransactionQuery, validate_transaction,
+    EmbeddedEvent, EmbeddedStage, Relation, Selection, Transaction, TransactionBlockView,
+    TransactionBounds, validate_transaction,
 };
 use crate::{
     Error, Result,
@@ -198,7 +198,7 @@ pub(super) fn decode<const IDS: bool, const DETAIL: bool>(
     view: &TransactionBlockView<'_>,
     visit_tx: &mut impl FnMut(Transaction) -> bool,
     visit_relation: &mut impl FnMut(Relation) -> bool,
-    query: Option<TransactionQuery>,
+    selection: Selection<'_>,
     ids: &[u64],
 ) -> Result<bool> {
     let columns = wire::unpack_columns::<33>(raw)?;
@@ -265,7 +265,7 @@ pub(super) fn decode<const IDS: bool, const DETAIL: bool>(
                 selected.next();
             }
         }
-        let retain = query.is_none_or(|q| q.matches_owner(&tx))
+        let retain = selection.matches_owner(&tx)
             && (!IDS || selected.peek().is_some_and(|wanted| **wanted == id));
         if retain {
             tx.attributes = attributes.read()?;
@@ -373,7 +373,7 @@ pub(super) fn decode<const IDS: bool, const DETAIL: bool>(
         previous_id = id;
         previous_begin = begin;
         actual.add_transaction(&tx);
-        if retain && query.is_none_or(|q| q.matches(&tx)) && !visit_tx(tx) {
+        if retain && selection.matches_activity(&tx) && !visit_tx(tx) {
             return Ok(false);
         }
     }

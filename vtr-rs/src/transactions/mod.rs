@@ -338,20 +338,45 @@ impl TransactionQuery {
             || self.end != u64::MAX
     }
 
-    fn matches(self, tx: &Transaction) -> bool {
-        self.matches_owner(tx)
-            && self.embedded_id.is_none_or(|id| {
-                tx.events.iter().any(|event| event.id == id)
-                    || tx.stages.iter().any(|stage| stage.id == id)
-            })
-    }
-
     fn matches_owner(self, tx: &Transaction) -> bool {
         tx.begin <= self.end
             && tx.end >= self.begin
             && self.generator.is_none_or(|id| id == tx.generator)
             && self.parent.is_none_or(|id| id == tx.parent)
             && self.id.is_none_or(|id| id == tx.id)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    Query(Option<TransactionQuery>),
+    Generators(&'a [GeneratorId]),
+}
+
+impl Selection<'_> {
+    fn filters_owners(self) -> bool {
+        match self {
+            Self::Query(q) => q.is_some_and(TransactionQuery::filters_owners),
+            Self::Generators(_) => true,
+        }
+    }
+
+    fn matches_owner(self, tx: &Transaction) -> bool {
+        match self {
+            Self::Query(q) => q.is_none_or(|query| query.matches_owner(tx)),
+            Self::Generators(ids) => ids.binary_search(&tx.generator).is_ok(),
+        }
+    }
+
+    fn matches_activity(self, tx: &Transaction) -> bool {
+        let Self::Query(Some(TransactionQuery {
+            embedded_id: Some(id),
+            ..
+        })) = self
+        else {
+            return true;
+        };
+        tx.events.iter().any(|e| e.id == id) || tx.stages.iter().any(|s| s.id == id)
     }
 }
 
@@ -577,6 +602,32 @@ pub(crate) struct TransactionDirectory {
 }
 
 impl TransactionDirectory {
+    pub(crate) fn max_page_bytes(&self) -> usize {
+        self.pages
+            .iter()
+            .map(|p| p.raw_length as usize)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn contains_any(&self, generators: &[GeneratorId]) -> bool {
+        self.bounds.transactions != 0
+            && generators
+                .iter()
+                .any(|id| self.ids.binary_search(id).is_ok())
+    }
+
+    pub(crate) fn estimated_rows(&self, generators: &[GeneratorId]) -> u64 {
+        let matches = generators
+            .iter()
+            .filter(|id| self.ids.binary_search(id).is_ok())
+            .count();
+        self.bounds
+            .transactions
+            .saturating_mul(matches as u64)
+            .div_ceil(self.ids.len() as u64)
+    }
+
     pub(crate) fn matches(&self, query: TransactionQuery) -> bool {
         self.bounds.transactions != 0
             && query
@@ -877,7 +928,7 @@ impl<'a> TransactionBlockView<'a> {
         query: Option<TransactionQuery>,
     ) -> Result<bool> {
         let raw = self.read_page(page)?;
-        self.decode_raw_page::<true>(&raw, page, tx, relation, query)
+        self.decode_raw_page::<true>(&raw, page, tx, relation, Selection::Query(query))
     }
 
     pub(crate) fn read_page(&self, page: &TransactionPage) -> Result<Vec<u8>> {
@@ -967,7 +1018,7 @@ impl<'a> TransactionBlockView<'a> {
         raw: &[u8],
         page: &TransactionPage,
         mut visit: impl FnMut(Transaction) -> bool,
-        query: Option<TransactionQuery>,
+        selection: Selection<'_>,
         ids: &[RecordId],
     ) -> Result<bool> {
         if page.bounds.relations != 0 {
@@ -984,13 +1035,21 @@ impl<'a> TransactionBlockView<'a> {
             previous = record.id;
             bounds.add_transaction(&record);
             (IDS && ids.binary_search(&record.id).is_err())
-                || query.is_some_and(|query| !query.matches(&record))
+                || !selection.matches_owner(&record)
+                || !selection.matches_activity(&record)
                 || visit(record)
         };
-        let complete = if query.is_some_and(TransactionQuery::filters_owners) {
-            scalar::decode::<true, IDS>(raw, page.bounds.transactions, self, accept, query, ids)
+        let complete = if selection.filters_owners() {
+            scalar::decode::<true, IDS>(raw, page.bounds.transactions, self, accept, selection, ids)
         } else {
-            scalar::decode::<false, IDS>(raw, page.bounds.transactions, self, accept, None, ids)
+            scalar::decode::<false, IDS>(
+                raw,
+                page.bounds.transactions,
+                self,
+                accept,
+                selection,
+                ids,
+            )
         }?;
         if let Some(error) = error {
             return Err(error);
@@ -1007,27 +1066,23 @@ impl<'a> TransactionBlockView<'a> {
         page: &TransactionPage,
         tx: &mut impl FnMut(Transaction) -> bool,
         relation: &mut impl FnMut(Relation) -> bool,
-        query: Option<TransactionQuery>,
+        selection: Selection<'_>,
     ) -> Result<bool> {
         if raw.len() != page.raw_length as usize {
             return Err(Error::Corrupt("loaded transaction page length mismatch"));
         }
         if raw.first() == Some(&2) {
-            self.decode_scalar_page::<false>(raw, page, tx, query, &[])
+            self.decode_scalar_page::<false>(raw, page, tx, selection, &[])
         } else {
-            page::decode::<false, DETAIL>(raw, page.bounds, self, tx, relation, query, &[])
+            page::decode::<false, DETAIL>(raw, page.bounds, self, tx, relation, selection, &[])
         }
     }
 
-    pub(crate) fn scan_generator<const DETAIL: bool>(
+    pub(crate) fn scan_generators<const DETAIL: bool>(
         &self,
-        generator: GeneratorId,
+        generators: &[GeneratorId],
         mut visit: impl FnMut(Transaction) -> bool,
     ) -> Result<()> {
-        let query = Some(TransactionQuery {
-            generator: Some(generator),
-            ..Default::default()
-        });
         let mut decoder = crate::codec::Decompressor::new();
         for page in &self.directory.pages {
             if page.bounds.transactions == 0 {
@@ -1039,8 +1094,13 @@ impl<'a> TransactionBlockView<'a> {
                 page.raw_length as usize,
                 &mut decoder,
             )?;
-            let complete =
-                self.decode_raw_page::<DETAIL>(&raw, page, &mut visit, &mut |_| true, query)?;
+            let complete = self.decode_raw_page::<DETAIL>(
+                &raw,
+                page,
+                &mut visit,
+                &mut |_| true,
+                Selection::Generators(generators),
+            )?;
             if !complete {
                 break;
             }
@@ -1089,7 +1149,13 @@ impl<'a> TransactionBlockView<'a> {
                 continue;
             }
             let complete = if raw.first() == Some(&2) {
-                self.decode_scalar_page::<true>(&raw, page, &mut visit, None, selected)?
+                self.decode_scalar_page::<true>(
+                    &raw,
+                    page,
+                    &mut visit,
+                    Selection::Query(None),
+                    selected,
+                )?
             } else {
                 page::decode::<true, DETAIL>(
                     &raw,
@@ -1097,7 +1163,7 @@ impl<'a> TransactionBlockView<'a> {
                     self,
                     &mut visit,
                     &mut |_| true,
-                    None,
+                    Selection::Query(None),
                     selected,
                 )?
             };
@@ -1148,7 +1214,13 @@ impl<'a> TransactionBlockView<'a> {
             let Some(raw) = load_page(index as u32, page)? else {
                 continue;
             };
-            if !self.decode_raw_page::<true>(&raw, page, &mut visit, &mut |_| true, Some(query))? {
+            if !self.decode_raw_page::<true>(
+                &raw,
+                page,
+                &mut visit,
+                &mut |_| true,
+                Selection::Query(Some(query)),
+            )? {
                 return Ok(());
             }
         }

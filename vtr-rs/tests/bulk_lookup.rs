@@ -294,3 +294,53 @@ fn generator_blocks_return_only_matching_owners_with_optional_activity() {
     assert_eq!(summaries, expected);
     assert_eq!(events, (32..96).map(|i| i * 10 + 2).collect::<Vec<_>>());
 }
+
+#[test]
+fn shared_blocks_return_each_selected_owner_once_with_its_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("merged.vtr");
+    let mut writer = Writer::create(&path).unwrap();
+    let [first, skipped, last] = ["first", "skipped", "last"].map(|name| {
+        writer
+            .transactions::<u64>(SourceOptions::new(name, None), "WORK")
+            .unwrap()
+    });
+    let event = writer.intern("dispatch").unwrap();
+    let mut expected = Vec::new();
+    for i in 0..64 {
+        let start = i * 10;
+        for source in [first, skipped, last] {
+            let tx = writer.begin_at(source, start, &i, None).unwrap();
+            let activity = (i >= 32).then_some(start + 1);
+            if let Some(time) = activity {
+                writer
+                    .embedded_event(tx.owner(), time, event, vec![])
+                    .unwrap();
+            }
+            writer.end_at(tx, start + 2, Status::Ok).unwrap();
+            if source.id() != skipped.id() {
+                expected.push((source.id(), tx.id(), i, activity));
+            }
+        }
+        if i == 31 {
+            writer.flush().unwrap();
+        }
+    }
+    writer.close().unwrap();
+    let reader = Reader::open(path).unwrap();
+    let mut rows = Vec::new();
+    for block in reader.transaction_blocks_for([last.id(), first.id(), last.id()]) {
+        block
+            .visit(|row| {
+                rows.push((
+                    row.generator().unwrap(),
+                    row.id(),
+                    row.decode::<u64>().unwrap(),
+                    row.events().first().map(|e| e.time),
+                ));
+                true
+            })
+            .unwrap();
+    }
+    assert_eq!(rows, expected);
+}

@@ -1,6 +1,6 @@
 //! Streaming resolution of caller-selected IDs across owner, located, and embedded records.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::{Embedded, Reader, Record};
 use crate::{RecordId, Result, records::id_range};
@@ -9,7 +9,7 @@ use crate::{RecordId, Result, records::id_range};
 pub struct TransactionBlock<'a> {
     reader: &'a Reader,
     section: &'a super::Section,
-    generator: crate::GeneratorId,
+    generators: Arc<[crate::GeneratorId]>,
 }
 
 impl TransactionBlock<'_> {
@@ -25,40 +25,67 @@ impl TransactionBlock<'_> {
         self.scan::<false>(|record| visit(RecordSummary(record)))
     }
 
+    /// Largest decompressed page that can be live during a visit.
+    #[must_use]
+    pub fn max_page_bytes(&self) -> usize {
+        self.reader.transaction_directories[&self.section.block_number].max_page_bytes()
+    }
+
+    /// Scheduling hint assuming an even distribution across the block's generators.
+    /// The actual number of matches can be higher or lower.
+    #[must_use]
+    pub fn estimated_rows(&self) -> u64 {
+        self.reader.transaction_directories[&self.section.block_number]
+            .estimated_rows(&self.generators)
+    }
+
     fn scan<const DETAIL: bool>(&self, mut visit: impl FnMut(Record) -> bool) -> Result<()> {
-        let kind = self
-            .reader
-            .declarations
-            .generators
-            .get(self.generator)?
-            .kind;
         self.reader
             .transaction_block(self.section)?
-            .scan_generator::<DETAIL>(self.generator, |raw| visit(self.reader.retain(raw, kind)))
+            .scan_generators::<DETAIL>(&self.generators, |raw| {
+                let kind = self
+                    .reader
+                    .declarations
+                    .generators
+                    .get(raw.generator)
+                    .expect("validated generator")
+                    .kind;
+                visit(self.reader.retain(raw, kind))
+            })
     }
 }
 
 impl Reader {
-    /// Blocks containing transactions or clocks from this generator. Blocks can
-    /// be visited concurrently. As with summaries, use validate for a full check.
+    /// Blocks containing transactions or clocks from this generator.
     pub fn transaction_blocks(
         &self,
         generator: crate::GeneratorId,
     ) -> impl Iterator<Item = TransactionBlock<'_>> {
-        let query = crate::TransactionQuery {
-            generator: Some(generator),
-            ..Default::default()
-        };
-        self.sections()
-            .iter()
-            .filter(move |s| {
-                s.kind == 5 && self.transaction_directories[&s.block_number].matches(query)
-            })
-            .map(move |section| TransactionBlock {
+        self.transaction_blocks_for([generator])
+    }
+
+    /// Visit each matching block once, even when generators share pages or
+    /// appear repeatedly in the selection. Blocks can be scanned concurrently.
+    pub fn transaction_blocks_for(
+        &self,
+        generators: impl IntoIterator<Item = crate::GeneratorId>,
+    ) -> impl Iterator<Item = TransactionBlock<'_>> {
+        let mut ids: Vec<_> = generators.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let generators: Arc<[_]> = ids.into();
+        self.sections().iter().filter_map(move |section| {
+            if section.kind != 5
+                || !self.transaction_directories[&section.block_number].contains_any(&generators)
+            {
+                return None;
+            }
+            Some(TransactionBlock {
                 reader: self,
                 section,
-                generator,
+                generators: generators.clone(),
             })
+        })
     }
 
     /// Resolves IDs by page, visiting each found input occurrence with its input index.

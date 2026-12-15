@@ -1,4 +1,4 @@
-use super::{Transaction, TransactionBlockView, TransactionQuery, validate_transaction};
+use super::{Selection, Transaction, TransactionBlockView, validate_transaction};
 use crate::{
     Error, Result,
     records::{GeneratorId, Generators, RecordKind},
@@ -139,7 +139,7 @@ pub(super) fn decode<const SELECTIVE: bool, const IDS: bool>(
     expected: u64,
     view: &TransactionBlockView<'_>,
     mut visit: impl FnMut(Transaction) -> bool,
-    query: Option<TransactionQuery>,
+    selection: Selection<'_>,
     selected_ids: &[u64],
 ) -> Result<bool> {
     let types = view.types;
@@ -247,7 +247,7 @@ pub(super) fn decode<const SELECTIVE: bool, const IDS: bool>(
             ..Transaction::default()
         };
         // Unsigned planes are validated as columns, independently of row materialization.
-        if (!SELECTIVE || query.is_none_or(|query| query.matches_owner(&tx)))
+        if (!SELECTIVE || selection.matches_owner(&tx))
             && (!IDS || selected_ids.binary_search(&tx.id).is_ok())
         {
             tx.payload.reserve_exact(words * 8);
